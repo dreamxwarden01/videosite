@@ -118,7 +118,7 @@ async function deleteCourse(courseId) {
 
             const now = new Date();
             const delayedAt = new Date(now.getTime() + 2 * 60 * 1000);
-            const attachmentAt = new Date(now.getTime() + 60 * 1000);
+            const attachmentAt = new Date(now.getTime() + 62 * 60 * 1000);
             const activeVideoIds = new Set(activeJobs.map(job => String(job.video_id)));
             const processingStatuses = new Set(['worker_downloading', 'processing', 'worker_uploading']);
             const plan = new Map();
@@ -149,13 +149,19 @@ async function deleteCourse(courseId) {
             for (const session of inflightSessions) {
                 if (session.type === 'attachment') {
                     const prefix = `attachments/${deletedCourseId}/`;
-                    if (!session.object_key.startsWith(prefix) || session.object_key.length === prefix.length) {
+                    const staging = `attachment-staging/${deletedCourseId}/`;
+                    if ((!session.object_key.startsWith(prefix) || session.object_key.length === prefix.length)
+                        && (!session.object_key.startsWith(staging) || session.object_key.length === staging.length)) {
                         throw invalidTarget();
                     }
                     add('key', session.object_key, attachmentAt);
                 }
             }
             add('prefix', `attachments/${deletedCourseId}/`, now);
+            // Browser PUT capabilities can remain valid after the course cascade.
+            // Staging is distinct from accepted data, and the dedicated GC also
+            // catches arbitrarily late writes after this expiry-aware sweep.
+            add('prefix', `attachment-staging/${deletedCourseId}/`, attachmentAt);
             // Posters can exist before completion and while an aborted writer
             // is cancelling, even when no video currently reports processing.
             add('prefix', `posters/${deletedCourseId}/`, delayedAt);

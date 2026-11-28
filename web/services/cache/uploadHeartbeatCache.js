@@ -56,15 +56,18 @@ async function init(uploadId, { userId, type }) {
 async function recordHeartbeat(uploadId, userId) {
     const redis = getClient();
     const k = key(uploadId);
-    const cached = await redis.hgetall(k);
-    if (!cached || !cached.user_id) return false;
-    if (String(cached.user_id) !== String(userId)) return false;   // UUID hex now, not INT
-    await redis.multi()
-        .hset(k, 'last_heartbeat', String(Date.now()))
-        .expire(k, CACHE_TTL_SECONDS)
-        .sadd(DIRTY, uploadId)
-        .exec();
-    return true;
+    // Owner check + write is atomic with terminal DEL. A delayed heartbeat
+    // must not recreate a partially cleared hash after cancellation/completion.
+    const accepted = await redis.eval(`
+        if redis.call('HGET',KEYS[1],'user_id') ~= ARGV[1] then return 0 end
+        local kind=redis.call('HGET',KEYS[1],'type')
+        if kind ~= 'video' and kind ~= 'attachment' then return 0 end
+        if not tonumber(redis.call('HGET',KEYS[1],'last_heartbeat')) then return 0 end
+        redis.call('HSET',KEYS[1],'last_heartbeat',ARGV[2])
+        redis.call('EXPIRE',KEYS[1],ARGV[3])
+        redis.call('SADD',KEYS[2],ARGV[4])
+        return 1`, 2, k, DIRTY, String(userId), String(Date.now()), String(CACHE_TTL_SECONDS), uploadId);
+    return Number(accepted) === 1;
 }
 
 /**

@@ -84,17 +84,17 @@ test('course deletion commits every cleanup intent before remote effects, includ
     const f=fixture(); await f.service.deleteCourse('00012');
     assert.equal(f.state.exists,false);
     const rows=f.state.pending;
-    assert.equal(rows.length,6);
+    assert.equal(rows.length,7);
     assert.deepEqual(rows.map(r=>r.target),[
         'source/Upload000001/', hashA+'/',hashB+'/',
-        'attachments/12/Material0001.pdf','attachments/12/','posters/12/',
+        'attachments/12/Material0001.pdf','attachments/12/','attachment-staging/12/','posters/12/',
     ]);
     assert.equal(rows.find(r=>r.target===hashA+'/').hash,hashA);
     const at=rows[0].at;
     assert.equal(rows.find(r=>r.target===hashB+'/').at-at,120000,'leased jobs retain the writer buffer even before video status advances');
-    assert.equal(rows.find(r=>r.mode==='key').at-at,60000);
+    assert.equal(rows.find(r=>r.mode==='key').at-at,3720000);
     assert.equal(rows.find(r=>r.target==='posters/12/').at-at,120000,'early posters always retain the cancellation grace');
-    assert.equal(f.events.filter(x=>x==='enqueue').length,6);
+    assert.equal(f.events.filter(x=>x==='enqueue').length,7);
     assert.ok(f.events.lastIndexOf('enqueue')<f.events.indexOf('delete'));
     assert.ok(f.events.indexOf('commit')<f.events.findIndex(x=>x.startsWith('effect:')));
     assert.ok(f.events.indexOf('release')<f.events.findIndex(x=>x.startsWith('effect:')));
@@ -124,7 +124,7 @@ test('failed commit keeps course/queue atomic and invalidates only refillable me
 test('lost commit response clears metadata without aborting writers or discarding buffered state',async()=>{
     const f=fixture({failCommit:'after'});
     await assert.rejects(f.service.deleteCourse(12),/fixture lost commit response/);
-    assert.equal(f.state.exists,false);assert.equal(f.state.pending.length,6);
+    assert.equal(f.state.exists,false);assert.equal(f.state.pending.length,7);
     assert.deepEqual(f.effects.map(([name])=>name).sort(),['course','course-list','videos']);
 });
 
@@ -137,7 +137,7 @@ test('failed rollback destroys the connection instead of returning it to the poo
 test('cache and abort failures after commit remain visible but do not discard the plan or fail the committed delete',async()=>{
     const f=fixture({failEffects:['videos','course','abort']});
     await f.service.deleteCourse(12);
-    assert.equal(f.state.exists,false);assert.equal(f.state.pending.length,6);
+    assert.equal(f.state.exists,false);assert.equal(f.state.pending.length,7);
     assert.ok(f.effects.some(([name])=>name==='course-list'));assert.ok(f.effects.some(([name])=>name==='transcode'));
     assert.equal(f.errors.length,3);
     assert.ok(!JSON.stringify(f.errors).includes('sensitive fixture message'));
@@ -175,7 +175,7 @@ test('duplicate source references produce one narrow source sweep',async()=>{
     ],jobs:[],sessions:[]});
     await f.service.deleteCourse(12);
     assert.equal(f.state.pending.filter(r=>r.target==='source/Upload000001/').length,1);
-    assert.equal(f.state.pending.length,5);
+    assert.equal(f.state.pending.length,6);
 });
 
 
@@ -199,4 +199,8 @@ test('all processing rows are locked but only active jobs with IDs trigger write
     assert.equal(b.at-a.at,120000);
     assert.deepEqual(f.effects.filter(([name])=>name==='timer').map(([,args])=>args[0]),['Job000000002']);
     assert.deepEqual(Array.from(f.effects.find(([name])=>name==='transcode')[1][0]),['Job000000002']);
+});
+
+test('new staging uploads retain expiry-aware cleanup on course deletion',async()=>{
+ const f=fixture({sessions:[{upload_id:'Upload000002',type:'attachment',object_key:'attachment-staging/12/Upload000002/file.pdf'}]});await f.service.deleteCourse(12);assert.ok(f.state.pending.some(r=>r.target==='attachment-staging/12/Upload000002/file.pdf'));assert.ok(f.state.pending.some(r=>r.target==='attachment-staging/12/'));
 });

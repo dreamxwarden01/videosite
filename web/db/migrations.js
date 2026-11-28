@@ -1217,6 +1217,10 @@ async function runMigrations({ strict = false } = {}) {
                 id: '054_video_poster_state',
                 up: async () => require('./posterStateMigration').migratePosterState(pool),
             },
+            {
+                id: '055_attachment_upload_batches',
+                up: async () => require('./attachmentBatchMigration').migrateAttachmentBatches(pool),
+            },
         ];
 
         for (const migration of migrations) {

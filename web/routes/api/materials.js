@@ -4,37 +4,15 @@ const { requireAuth } = require('../../middleware/auth');
 const { checkPermission } = require('../../middleware/permissions');
 const { getPool, idBuf } = require('../../config/database');
 const {
-    generateMaterialId,
-    getPresignedUploadUrl,
-    getObjectSize,
     getPresignedDownloadUrl,
-    applyHeaders,
-    createMaterialRecord,
     getMaterialsByCourse,
     getMaterialById,
     updateMaterial,
     deleteMaterial,
     getCoursesWithMaterialCount,
 } = require('../../services/materialService');
-const {
-    generateUploadId,
-    createSession,
-    getSession,
-    heartbeat,
-    markCompleting,
-    markCompleted,
-    abortAttachmentSession,
-} = require('../../services/uploadSessionService');
-const deletionService = require('../../services/deletionService');
+const { heartbeat } = require('../../services/uploadSessionService');
 const courseCache = require('../../services/cache/courseCache');
-
-const MAX_FILE_SIZE = 100 * 1024 * 1024; // 100 MB
-const BLOCKED_EXTENSIONS = ['.mp4', '.mkv', '.avi', '.mov', '.wmv', '.flv', '.webm', '.ts', '.m3u8'];
-
-function getExtension(filename) {
-    const dot = filename.lastIndexOf('.');
-    return dot >= 0 ? filename.substring(dot).toLowerCase() : '';
-}
 
 // Inline enrollment check helper
 async function checkEnrollment(user, courseId) {
@@ -85,6 +63,8 @@ router.get('/materials/courses/:courseId', requireAuth, async (req, res) => {
                 module_number: m.module_number,
                 uploaded_by: m.uploaded_by,
                 created_at: m.created_at,
+                batch_id: m.batch_id,
+                item_index: m.item_index,
             })),
         });
     } catch (err) {
@@ -93,183 +73,42 @@ router.get('/materials/courses/:courseId', requireAuth, async (req, res) => {
     }
 });
 
-// ── 3. POST /materials/courses/:courseId/upload — initiate upload ──
-//
-// Creates an `upload_sessions` row of type='attachment' and returns the
-// uploadId + presigned PUT URL. The `course_materials` row is NOT
-// created until `/complete` — keeps the materials table free of
-// uploading placeholders.
-router.post('/materials/courses/:courseId/upload', requireAuth, checkPermission('uploadAttachments'), async (req, res) => {
+// Batch/item state is independent of a physical upload attempt. Every mutation
+// checks the current owner, course and enrollment again inside its transaction.
+const attachments = require('../../services/attachmentUploadService');
+const uploadAuth = [requireAuth, checkPermission('uploadAttachments')];
+const endpoint = handler => async (req,res) => {
     try {
-        const user = res.locals.user;
-        const courseId = parseInt(req.params.courseId);
-
-        if (!await checkEnrollment(user, courseId)) {
-            return res.status(403).json({ error: 'You are not enrolled in this course.' });
-        }
-
-        const { filename, fileSize, contentType, module_number } = req.body;
-        if (!filename || !fileSize || !module_number) {
-            return res.status(400).json({ error: 'filename, fileSize, and a module number are required.' });
-        }
-        // fileSize is signed into the presigned URL below, so it has to be a real
-        // integer — a non-numeric value would make `> MAX_FILE_SIZE` NaN-false and
-        // sail through, then be signed as garbage.
-        const declaredSize = Number(fileSize);
-        if (!Number.isInteger(declaredSize) || declaredSize <= 0) {
-            return res.status(400).json({ error: 'invalid fileSize' });
-        }
-        if (declaredSize > MAX_FILE_SIZE) {
-            return res.status(400).json({ error: 'File size exceeds 100 MB limit.' });
-        }
-
-        const ext = getExtension(filename);
-        if (BLOCKED_EXTENSIONS.includes(ext)) {
-            return res.status(400).json({ error: 'Video files are not allowed. Use the video upload feature instead.' });
-        }
-        if (!ext) {
-            return res.status(400).json({ error: 'File must have an extension.' });
-        }
-
-        // Generate IDs + R2 key
-        const uploadId = generateUploadId();
-        const materialFileId = generateMaterialId();
-        const objectKey = `attachments/${courseId}/${materialFileId}${ext}`;
-        const finalContentType = contentType || 'application/octet-stream';
-
-        // Open the session (heartbeat tracking starts now)
-        await createSession({
-            type: 'attachment',
-            uploadId,
-            courseId,
-            objectKey,
-            contentType: finalContentType,
-            originalFilename: filename,
-            fileSizeBytes: declaredSize,
-            createdBy: user.user_id,
-        });
-
-        // Presigned PUT URL — the client uploads directly to R2. The declared
-        // size is SIGNED into it, so R2 refuses any body of a different length.
-        const uploadUrl = await getPresignedUploadUrl(objectKey, finalContentType, declaredSize);
-
-        res.status(201).json({ uploadId, uploadUrl });
-    } catch (err) {
-        console.error('Material upload initiate error:', err);
-        res.status(500).json({ error: 'Failed to initiate upload.' });
+        const result = await handler(req,res.locals.user);
+        res.status(result.state === 'completing' ? 202 : 200).json(result);
+    } catch (error) {
+        const status = Number.isInteger(error.status) ? error.status : 503;
+        // Never log presigned URLs, object credentials or provider response bodies.
+        console.error('Attachment request failed:', {code:error.code || 'ATTACHMENT_UNAVAILABLE',status});
+        res.status(status).json({error:status >= 500 ? 'Upload service is temporarily unavailable. Please retry.' : error.message,code:error.code || 'ATTACHMENT_UNAVAILABLE',...(Number.isInteger(error.itemIndex)?{itemIndex:error.itemIndex}:{})});
     }
-});
-
-// ── 4. POST /materials/:uploadId/heartbeat — keep session alive ──
-//
-// Goes through Redis (no DB write per tick). Returns 204 on accepted,
-// 404 if session is missing/terminal/owned-by-different-user. Client
-// stops heartbeating on a 404.
-router.post('/materials/:uploadId/heartbeat', requireAuth, checkPermission('uploadAttachments'), async (req, res) => {
+};
+router.post('/materials/courses/:courseId/batches', ...uploadAuth, endpoint((req,user)=>attachments.reserveBatch(req.params.courseId,user,req.body)));
+router.get('/materials/batches/:batchId', ...uploadAuth, endpoint((req,user)=>attachments.getBatch(req.params.batchId,user)));
+router.post('/materials/batches/:batchId/items/:itemIndex/start', ...uploadAuth, endpoint((req,user)=>attachments.startItem(req.params.batchId,Number(req.params.itemIndex),user,req.body)));
+router.post('/materials/batches/:batchId/cancel', ...uploadAuth, endpoint((req,user)=>attachments.cancelBatch(req.params.batchId,user,req.body)));
+router.get('/materials/uploads/:uploadId', ...uploadAuth, endpoint((req,user)=>attachments.getUpload(req.params.uploadId,user)));
+// Older open tabs keep using these per-object endpoints. New init is internally
+// a one-item batch; old sessions are finalized through the same receipt arbiter.
+router.post('/materials/courses/:courseId/upload', ...uploadAuth, endpoint((req,user)=>attachments.legacyStart(req.params.courseId,user,req.body)));
+router.post('/materials/:uploadId/complete', ...uploadAuth, endpoint((req,user)=>attachments.completeUpload(req.params.uploadId,user,req.body?.module_number)));
+router.post('/materials/:uploadId/abort', ...uploadAuth, endpoint((req,user)=>attachments.abortUpload(req.params.uploadId,user)));
+router.post('/materials/:uploadId/heartbeat', ...uploadAuth, async(req,res)=>{
     try {
-        const accepted = await heartbeat(req.params.uploadId, res.locals.user.user_id);
-        if (!accepted) return res.status(404).json({ error: 'Session not found.' });
+        const state=await attachments.getUpload(req.params.uploadId,res.locals.user);
+        if(!['active','completing'].includes(state.state))return res.status(404).json({error:'Session ended.',state:state.state,code:state.state==='aborted'?'UPLOAD_ABORTED':'UPLOAD_COMPLETED'});
+        if(!await heartbeat(req.params.uploadId,res.locals.user.user_id,'attachment')) {
+            const current=await attachments.getUpload(req.params.uploadId,res.locals.user);
+            if(['aborted','completed'].includes(current.state))return res.status(404).json({error:'Session ended.',state:current.state,code:current.state==='aborted'?'UPLOAD_ABORTED':'UPLOAD_COMPLETED'});
+            return res.status(503).json({error:'Unable to confirm upload.',code:'HEARTBEAT_UNAVAILABLE'});
+        }
         res.status(204).end();
-    } catch (err) {
-        console.error('Material heartbeat error:', err);
-        res.status(500).json({ error: 'Failed to heartbeat.' });
-    }
-});
-
-// ── 5. POST /materials/:uploadId/complete — finalize upload ──
-//
-// Re-stamps the R2 object's Content-Type / Cache-Control via
-// CopyObject, verifies the course still exists (410 if not, with R2
-// cleanup enqueued), and inserts the `course_materials` row. Returns
-// `{ materialId }` on success.
-router.post('/materials/:uploadId/complete', requireAuth, checkPermission('uploadAttachments'), async (req, res) => {
-    try {
-        const userId = res.locals.user.user_id;
-        const uploadId = req.params.uploadId;
-
-        const session = await getSession(uploadId);
-        if (!session || session.type !== 'attachment'
-            || session.created_by !== userId
-            || !['active', 'completing'].includes(session.status)) {
-            return res.status(404).json({ error: 'Session not found.' });
-        }
-
-        // Hold the session across the work below so a concurrent stale
-        // timer doesn't fire on us.
-        await markCompleting(uploadId);
-
-        // Course-existence safety net: if the course was deleted while
-        // the upload was in flight, drop the R2 object and tell the
-        // client.
-        const course = await courseCache.getCourseMeta(session.course_id);
-        if (!course || course.is_active !== 1) {
-            await deletionService.enqueueKey(session.object_key, {
-                source: 'orphaned_attachment',
-            });
-            // Mark completed (terminal) just so the row doesn't linger
-            // as 'completing' for the resetStaleUploads sweep.
-            await markCompleted(uploadId, null);
-            return res.status(410).json({ error: 'Course deleted.' });
-        }
-
-        // Backstop to the signed content-length: ask R2 what actually landed
-        // rather than trusting the size the client declared at session-create.
-        // Anything over the cap is dropped instead of recorded.
-        const actualSize = await getObjectSize(session.object_key);
-        if (actualSize === null) {
-            await markCompleted(uploadId, null);
-            return res.status(422).json({ error: 'Upload not found in storage.' });
-        }
-        if (actualSize > MAX_FILE_SIZE) {
-            await deletionService.enqueueKey(session.object_key, { source: 'oversize_attachment' });
-            await markCompleted(uploadId, null);
-            return res.status(413).json({ error: 'Uploaded file exceeds the 100 MB limit.' });
-        }
-
-        // Re-stamp the object's headers from the cached content_type.
-        await applyHeaders(session.object_key, session.content_type);
-
-        // Insert the real `course_materials` row — with the VERIFIED size.
-        const module_number = req.body && typeof req.body.module_number === 'string' ? req.body.module_number : null;
-        const materialId = await createMaterialRecord(
-            session.course_id,
-            session.object_key,
-            session.original_filename,
-            actualSize,
-            session.content_type,
-            module_number,
-            userId
-        );
-
-        await markCompleted(uploadId, null);
-
-        res.status(200).json({ materialId });
-    } catch (err) {
-        console.error('Material complete error:', err);
-        res.status(500).json({ error: 'Failed to complete upload.' });
-    }
-});
-
-// ── 6. POST /materials/:uploadId/abort — cancel an in-flight upload ──
-//
-// Marks the session aborted and enqueues the R2 object for deletion
-// with a 60 s buffer (in case the client's PUT lands after the abort).
-router.post('/materials/:uploadId/abort', requireAuth, checkPermission('uploadAttachments'), async (req, res) => {
-    try {
-        const userId = res.locals.user.user_id;
-        const uploadId = req.params.uploadId;
-
-        const session = await getSession(uploadId);
-        if (!session || session.type !== 'attachment' || session.created_by !== userId) {
-            return res.status(404).json({ error: 'Session not found.' });
-        }
-
-        await abortAttachmentSession(uploadId);
-        res.status(204).end();
-    } catch (err) {
-        console.error('Material abort error:', err);
-        res.status(500).json({ error: 'Failed to abort upload.' });
-    }
+    }catch(error){res.status(error.status || 503).json({error:'Unable to confirm upload.',code:error.code || 'HEARTBEAT_UNAVAILABLE'});}
 });
 
 // ── 7. Presigned material URL — /view opens inline (browser), /download is an
@@ -359,7 +198,6 @@ router.delete('/materials/:materialId', requireAuth, checkPermission('deleteAtta
             return res.status(404).json({ error: 'Material not found.' });
         }
 
-        await deletionService.enqueueKey(objectKey, { source: 'material_delete' });
         res.status(204).end();
     } catch (err) {
         console.error('Material delete error:', err);

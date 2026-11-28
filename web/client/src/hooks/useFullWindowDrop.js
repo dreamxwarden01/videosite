@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { classifyFileDrop } from '../utils/fileDrop';
 
 /**
  * Watches window-level drag-and-drop events while `enabled` is true.
@@ -35,14 +36,19 @@ import { useEffect, useRef, useState } from 'react';
  * `refuse` must NOT be a dependency: flipping it mid-drag would tear down the
  * listeners and strand the depth counter, leaving the overlay stuck open.
  */
-export default function useFullWindowDrop({ enabled, multiple = false, refuse = false, onFiles }) {
+export default function useFullWindowDrop({ enabled, multiple = false, refuse = false, onFiles, inspectDirectories = false, onRefused }) {
     const [dragActive, setDragActive] = useState(false);
+    const [checkingFiles, setCheckingFiles] = useState(false);
     const onFilesRef = useRef(onFiles);
     onFilesRef.current = onFiles;
     const refuseRef = useRef(refuse);
     refuseRef.current = refuse;
     const multipleRef = useRef(multiple);
     multipleRef.current = multiple;
+    const inspectRef = useRef(inspectDirectories);
+    inspectRef.current = inspectDirectories;
+    const refusedRef = useRef(onRefused);
+    refusedRef.current = onRefused;
 
     useEffect(() => {
         if (!enabled) {
@@ -50,10 +56,15 @@ export default function useFullWindowDrop({ enabled, multiple = false, refuse = 
             // modal closes while a file is hovering): drop the overlay
             // and any pending state on the floor.
             setDragActive(false);
+            setCheckingFiles(false);
             return undefined;
         }
 
         let depth = 0;
+        let alive = true;
+        let pending = 0;
+        let deliveries = Promise.resolve();
+        const controller = new AbortController();
 
         const isFileDrag = (e) => {
             // dataTransfer.types is a DOMStringList during dragenter;
@@ -92,7 +103,23 @@ export default function useFullWindowDrop({ enabled, multiple = false, refuse = 
             e.preventDefault();
             depth = 0;
             setDragActive(false);
-            if (refuseRef.current) return;
+            if (refuseRef.current) { refusedRef.current?.(); return; }
+            if (inspectRef.current) {
+                // Capture the entries synchronously before the drag data store
+                // becomes protected. Deliver separate drops in arrival order.
+                const classified = classifyFileDrop(e.dataTransfer, { signal: controller.signal });
+                pending++;
+                setCheckingFiles(true);
+                deliveries = deliveries.then(() => classified).then(result => {
+                    if (!alive || !onFilesRef.current) return;
+                    if (refuseRef.current) { refusedRef.current?.(); return; }
+                    onFilesRef.current(multipleRef.current ? result.files : result.files.slice(0, 1), result);
+                }).catch(() => {}).finally(() => {
+                    pending--;
+                    if (alive) setCheckingFiles(pending > 0);
+                });
+                return;
+            }
             const dropped = e.dataTransfer && e.dataTransfer.files
                 ? Array.from(e.dataTransfer.files)
                 : [];
@@ -105,6 +132,8 @@ export default function useFullWindowDrop({ enabled, multiple = false, refuse = 
         window.addEventListener('dragover', handleOver);
         window.addEventListener('drop', handleDrop);
         return () => {
+            alive = false;
+            controller.abort();
             window.removeEventListener('dragenter', handleEnter);
             window.removeEventListener('dragleave', handleLeave);
             window.removeEventListener('dragover', handleOver);
@@ -112,5 +141,5 @@ export default function useFullWindowDrop({ enabled, multiple = false, refuse = 
         };
     }, [enabled]);
 
-    return { dragActive, refusing: dragActive && refuse };
+    return { dragActive, refusing: dragActive && refuse, checkingFiles };
 }

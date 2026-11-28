@@ -1,3 +1,4 @@
+import { sortMaterials } from '../utils/materialOrder';
 import { useState, useEffect, useRef, useMemo } from 'react';
 import { useParams, useNavigate, Link, useOutletContext } from 'react-router-dom';
 import { useSite } from '../context/SiteContext';
@@ -287,27 +288,7 @@ export default function CourseView({ tab }) {
 
   // Materials are fetched whole, so their sort is applied here (client-side);
   // videos come back already sorted by the server. NULL module number sinks last.
-  const sortedMaterials = useMemo(() => {
-    if (!materials) return materials;
-    const s = sortDir === 'desc' ? -1 : 1;
-    const mn = (m) => { const n = parseInt(m.module_number, 10); return Number.isNaN(n) ? null : n; };
-    const byModule = (a, b) => {
-      const wa = mn(a), wb = mn(b);
-      if (wa == null && wb == null) return 0;
-      if (wa == null) return 1;
-      if (wb == null) return -1;
-      return (wa - wb) * s;
-    };
-    const byDate = (a, b) => (((a.created_at || '') < (b.created_at || '') ? -1 : (a.created_at || '') > (b.created_at || '') ? 1 : 0)) * s;
-    const byId = (a, b) => (a.material_id - b.material_id) * s;
-    const byName = (a, b) => (a.filename || '').localeCompare(b.filename || '') * s;
-    const cmp = sortField === 'name'
-      ? (a, b) => byName(a, b) || byModule(a, b) || byDate(a, b) || byId(a, b)
-      : sortField === 'date'
-        ? (a, b) => byDate(a, b) || byModule(a, b) || byId(a, b)
-        : (a, b) => byModule(a, b) || byDate(a, b) || byId(a, b);
-    return materials.slice().sort(cmp);
-  }, [materials, sortField, sortDir]);
+  const sortedMaterials = useMemo(() => sortMaterials(materials, { field: sortField, dir: sortDir }), [materials, sortField, sortDir]);
 
   const total = isVideos ? vTotal : (sortedMaterials?.length ?? 0);
   // Whether the count/data is confirmed for the CURRENT course (not the stale

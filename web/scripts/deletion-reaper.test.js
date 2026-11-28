@@ -24,8 +24,24 @@ function fixture(options = {}) {
                 selects++;
                 return [rows.filter(item => item.due).slice(0, 1)];
             }
+            if (/^SELECT id FROM pending_deletes/.test(sql)) {
+                return [rows.filter(item => item.id === values[0] && item.due && (!sql.includes('claimed_at IS NOT NULL') || item.claimed))];
+            }
+            if (/^SELECT material_id FROM course_materials/.test(sql)) return [options.materialRefs || []];
+            if (/^SELECT upload_id FROM upload_sessions/.test(sql)) return [options.activeStaging ? [{ upload_id: 'Upload000001' }] : []];
             sqlWrites.push({ sql, values: plain(values) });
             timeline.push({ type: 'sql', sql, values: plain(values) });
+            if (/^UPDATE pending_deletes SET claimed_at/.test(sql)) {
+                if (options.onClaim) await options.onClaim({ rows });
+                const item = rows.find(item => item.id === values[0] && item.due);
+                if (item) item.claimed = true;
+                return [{ affectedRows: item ? 1 : 0 }];
+            }
+            if (/^UPDATE pending_deletes SET execute_at=DATE_ADD/.test(sql)) {
+                const item = rows.find(item => item.id === values[1]);
+                if (item) { item.due = false; item.guard = JSON.parse(values[0]).code; }
+                return [{ affectedRows: item ? 1 : 0 }];
+            }
             if (/^DELETE FROM pending_deletes/.test(sql)) {
                 deletes++;
                 if (options.onDelete) await options.onDelete({ deletes, rows });
@@ -301,4 +317,55 @@ test('default enqueue timestamps are finite Unix seconds rather than timezone-se
         assert.ok(Number.isFinite(item.values[index]));
         assert.ok(item.values[index] >= before && item.values[index] <= after);
     }
+});
+
+
+test('accepted candidate removed between queue selection and claim never reaches R2', async () => {
+    const f = fixture({ rows: [row(1, 'key', 'attachments/1/Upload000001/candidate.pdf')],
+        onClaim({ rows }) { rows.splice(0); } });
+    await f.service.runReaper();
+    assert.equal(f.requests.length, 0);
+    assert.equal(f.rows.length, 0);
+});
+test('attachment candidate cleanup is durably claimed before its R2 delete', async () => {
+    const f = fixture({ rows: [row(1, 'key', 'attachments/1/Upload000001/candidate.pdf')],
+        send(_command, { rows }) { assert.equal(rows[0].claimed, true); return {}; } });
+    await f.service.runReaper();
+    assert.equal(f.requests.length, 1);
+    assert.equal(f.rows.length, 0);
+    assert.ok(f.timeline.findIndex(x => x.type === 'sql' && x.sql.includes('claimed_at=')) < f.timeline.findIndex(x => x.type === 'r2'));
+});
+test('legacy shared attachment references defer deletion until the final reference is gone', async () => {
+    const options = { rows: [row(1, 'key', 'attachments/1/legacy.pdf')], materialRefs: [{ material_id: 11 }, { material_id: 12 }] };
+    const f = fixture(options);
+    await f.service.runReaper();
+    assert.equal(f.requests.length, 0);
+    assert.equal(f.rows[0].guard, 'LIVE_MATERIAL_REFERENCE');
+    options.materialRefs = []; f.rows[0].due = true;
+    await f.service.runReaper();
+    assert.equal(f.requests.length, 1);
+    assert.equal(f.rows.length, 0);
+});
+test('staging cleanup never races an active upload or finalization', async () => {
+    const options = { rows: [row(1, 'key', 'attachment-staging/1/Upload000001/file.pdf')], activeStaging: true };
+    const f = fixture(options);
+    await f.service.runReaper();
+    assert.equal(f.requests.length, 0);
+    assert.equal(f.rows[0].guard, 'LIVE_ATTACHMENT_ATTEMPT');
+    options.activeStaging = false; f.rows[0].due = true;
+    await f.service.runReaper();
+    assert.equal(f.requests.length, 1);
+});
+test('a live attachment under a course prefix prevents the entire prefix sweep', async () => {
+    const f = fixture({ rows: [row(1, 'prefix', 'attachments/1/')], materialRefs: [{ material_id: 11 }] });
+    await f.service.runReaper();
+    assert.equal(f.requests.length, 0, 'no LIST or DELETE is allowed');
+    assert.equal(f.rows.length, 1);
+});
+test('a failed claim cannot issue a destructive storage request', async () => {
+    const f = fixture({ rows: [row(1, 'key', 'attachments/1/Upload000001/candidate.pdf')],
+        onClaim() { throw new Error('synthetic claim connection loss'); } });
+    await f.service.runReaper();
+    assert.equal(f.requests.length, 0);
+    assert.equal(f.rows.length, 1);
 });

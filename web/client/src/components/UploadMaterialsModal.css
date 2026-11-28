@@ -1,0 +1,89 @@
+/* Scoped to this dialog: reuse product typography, fields, rows and buttons. */
+.vs-material-upload [hidden] { display: none !important; }
+.vs-material-upload .vs-modal { container: material-upload / inline-size; }
+.vs-material-upload .materials-head-actions { display: flex; align-items: center; gap: 8px; }
+.vs-material-upload .materials-head-actions .vs-btn svg { width: 14px; height: 14px; }
+.vs-material-upload .materials-bar { flex: none; padding: 13px 18px; border-bottom: 1px solid #eef0f2; background: #fbfcfd; }
+.vs-material-upload .materials-bar-line { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
+.vs-material-upload .materials-bulk { display: flex; align-items: center; gap: 9px; }
+.vs-material-upload .materials-bulk .vs-label { margin: 0; white-space: nowrap; }
+.vs-material-upload .materials-bulk .vs-input { width: 110px; padding: 6px 9px; }
+.vs-material-upload .materials-sort { margin-left: auto; display: flex; align-items: center; gap: 6px; color: #6b7280; font-size: 12px; }
+.vs-material-upload .materials-sort button,
+.vs-material-upload .materials-skipped-head button { padding: 2px 4px; border: 0; background: transparent; color: #1a73e8; font: inherit; cursor: pointer; }
+.vs-material-upload .materials-sort button:hover,
+.vs-material-upload .materials-skipped-head button:hover { text-decoration: underline; }
+.vs-material-upload .materials-scope { margin: 8px 0 0; color: #6b7280; font-size: 11.5px; }
+.vs-material-upload .materials-progress-line { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 12.5px; }
+.vs-material-upload .materials-progress-line > span:last-child { display: flex; align-items: center; gap: 4px; color: #6b7280; font-size: 11.5px; white-space: nowrap; }
+.vs-material-upload .materials-progress-line svg { width: 13px; height: 13px; }
+.vs-material-upload .materials-progress-line [data-material-focus]:focus { outline: none; }
+.vs-material-upload .materials-bar .vs-progress { margin-top: 8px; }
+.vs-material-upload .materials-notice { display: flex; align-items: flex-start; gap: 8px; padding: 8px 8px 8px 11px; margin: 0 0 12px; border-radius: 8px; background: #e8f0fe; color: #1f3b6e; font-size: 12.5px; }
+.vs-material-upload .materials-notice.warn { background: #fef7e0; color: #7a4a00; }
+.vs-material-upload .materials-notice.error { background: #fce8e6; color: #8c1d18; }
+.vs-material-upload .materials-notice p { flex: 1; min-width: 0; margin: 0; }
+.vs-material-upload .materials-notice > svg { width: 16px; height: 16px; flex: none; }
+.vs-material-upload .materials-notice .vs-fl-x { color: inherit; width: 22px; height: 22px; }
+.vs-material-upload .materials-dropzone { display: block; width: 100%; font: inherit; color: inherit; }
+.vs-material-upload .materials-dropzone > span { display: block; }
+.vs-material-upload .materials-dropzone .vs-dropzone-ico { display: flex; }
+.vs-material-upload .materials-list,
+.vs-material-upload .materials-skipped ul { list-style: none; margin: 0; padding: 0; }
+.vs-material-upload .materials-list { position: relative; }
+.vs-material-upload .materials-row { min-height: 52px; }
+.vs-material-upload .materials-row.is-stage { position: relative; padding-left: 44px; }
+.vs-material-upload .materials-grip { position: absolute; top: 0; bottom: 0; left: 0; width: 36px; height: auto; margin: 0; padding: 0; border: 0; border-radius: 0; background: transparent; color: #9ca3af; display: flex; align-items: center; justify-content: center; cursor: grab; touch-action: none; box-shadow: none; outline: none; }
+.vs-material-upload .materials-grip:hover,
+.vs-material-upload .materials-grip:active,
+.vs-material-upload .materials-grip:focus,
+.vs-material-upload .materials-grip:focus-visible { border: 0; background: transparent; color: #9ca3af; box-shadow: none; outline: none; }
+.vs-material-upload .materials-grip svg { width: 16px; height: 16px; }
+.vs-material-upload .materials-controls { display: flex; gap: 6px; align-items: center; flex: none; }
+.vs-material-upload .materials-input-error { border-color: #e7b8b5; }
+.vs-material-upload .materials-note-error { color: #a43a34; }
+.vs-material-upload .materials-row.is-dragging { position: relative; z-index: 3; }
+.vs-material-upload .materials-row.is-dragging .materials-grip { cursor: grabbing; }
+.vs-material-upload .materials-list.is-sorting { user-select: none; -webkit-user-select: none; }
+body.vs-materials-grabbing .vs-material-upload,
+body.vs-materials-grabbing .vs-material-upload * { cursor: grabbing !important; }
+.vs-material-upload .materials-skipped { margin-top: 14px; }
+.vs-material-upload .materials-skipped-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; color: #6b7280; font-size: 12px; }
+.vs-material-upload .materials-position { width: 24px; margin-left: -4px; text-align: center; flex: none; font-size: 12px; color: #9ca3af; font-variant-numeric: tabular-nums; }
+.vs-material-upload .materials-sub { height: 18px; display: flex; align-items: center; min-width: 0; margin-top: 3px; }
+.vs-material-upload .materials-sub .vs-fl-s { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vs-material-upload .materials-sub .vs-progress { margin-top: 0; width: 100%; }
+.vs-material-upload .materials-module-tag { width: 64px; flex: none; text-align: center; font-size: 12px; color: #374151; background: #f1f3f4; border-radius: 6px; padding: 3px 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vs-material-upload .materials-status { width: 80px; flex: none; display: flex; align-items: center; justify-content: flex-end; gap: 4px; font-size: 11.5px; color: #6b7280; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.vs-material-upload .materials-status svg { width: 15px; height: 15px; }
+.vs-material-upload .materials-status.is-ok { color: #137333; font-weight: 500; }
+.vs-material-upload .materials-row.is-error { background: #fef7f6; }
+.vs-material-upload .materials-row:focus { outline: none; }
+.vs-material-upload .materials-row:focus-visible { box-shadow: inset 0 0 0 2px #1a73e8; }
+.vs-material-upload .materials-pending { background: #d29922; }
+.vs-material-upload .materials-retry { display: inline-flex; align-items: center; gap: 4px; height: 26px; padding: 0 8px; border: 1px solid #d1d5db; border-radius: 6px; background: #fff; color: #1f2937; font: inherit; font-size: 12px; cursor: pointer; }
+.vs-material-upload .materials-retry:hover { background: #f1f3f4; }
+.vs-material-upload .materials-retry svg { width: 13px; height: 13px; }
+.vs-material-upload .vs-modal-foot { flex-wrap: wrap; }
+.vs-material-upload .materials-sr { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
+@container material-upload (max-width: 520px) {
+  .vs-material-upload .vs-modal-head { padding-left: 14px; padding-right: 10px; }
+  .vs-material-upload .materials-bar,
+  .vs-material-upload .vs-modal-body { padding-left: 12px; padding-right: 12px; }
+  .vs-material-upload .vs-modal-foot { padding: 10px 12px; }
+  .vs-material-upload .vs-modal-note { flex-basis: 100%; }
+  .vs-material-upload .materials-sort { margin-left: 0; }
+  .vs-material-upload .materials-row.is-stage { display: grid; grid-template-columns: minmax(0,1fr) 24px; grid-template-areas: "mn x" "ctl ctl"; column-gap: 9px; row-gap: 6px; padding: 8px 10px 8px 42px; }
+  .vs-material-upload .materials-row.is-stage .vs-cv-fico { display: none; }
+  .vs-material-upload .materials-row.is-stage .vs-fl-mn { grid-area: mn; }
+  .vs-material-upload .materials-row.is-stage .materials-controls { grid-area: ctl; }
+  .vs-material-upload .materials-row.is-stage .vs-fl-x { grid-area: x; }
+  .vs-material-upload .materials-row.is-locked { display: grid; grid-template-columns: 24px minmax(0,1fr) 76px; grid-template-areas: "p mn tag" "p mn st"; column-gap: 9px; row-gap: 3px; padding: 8px 10px; }
+  .vs-material-upload .materials-row.is-locked .vs-cv-fico { display: none; }
+  .vs-material-upload .materials-row.is-locked .materials-position { grid-area: p; align-self: center; }
+  .vs-material-upload .materials-row.is-locked .vs-fl-mn { grid-area: mn; align-self: center; }
+  .vs-material-upload .materials-row.is-locked .materials-module-tag { grid-area: tag; width: auto; justify-self: end; max-width: 76px; padding: 1px 6px; font-size: 11px; }
+  .vs-material-upload .materials-row.is-locked .materials-status { grid-area: st; width: auto; }
+}
+@media (max-width: 560px) { .vs-scrim.vs-material-upload { padding: 12px; } }
+@media (prefers-reduced-motion: reduce) { .vs-material-upload .vs-progress-fill { transition: none; } }

@@ -4,6 +4,7 @@ const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
 const { getR2Client, getR2BucketName } = require('../config/r2');
 const { getPool, idBuf } = require('../config/database');
 const courseListCache = require('./cache/courseListCache');
+const deletionService = require('./deletionService');
 
 // --- Base62 ID generation (same pattern as uploadSessionService.js) ---
 const BASE62 = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
@@ -28,7 +29,7 @@ function generateMaterialId() {
 // a 1 KB file will happily store gigabytes, and the size we record in the DB
 // becomes fiction. The client already PUTs exactly the file.size it declared, so
 // this costs nothing at the caller.
-async function getPresignedUploadUrl(objectKey, contentType, contentLength) {
+async function getPresignedUploadUrl(objectKey, contentType, contentLength, expiresIn = 3600) {
     const r2 = getR2Client();
     const bucket = getR2BucketName();
     const command = new PutObjectCommand({
@@ -38,23 +39,31 @@ async function getPresignedUploadUrl(objectKey, contentType, contentLength) {
         ContentLength: contentLength,
     });
     return getSignedUrl(r2, command, {
-        expiresIn: 3600,
+        expiresIn,
         signableHeaders: new Set(['content-length']),
     });
 }
 
 // Actual stored size straight from R2 — the only number we didn't take on trust.
 // null when the object is missing.
-async function getObjectSize(objectKey) {
-    try {
-        const r = await getR2Client().send(new HeadObjectCommand({
-            Bucket: getR2BucketName(),
-            Key: objectKey,
-        }));
-        return r.ContentLength ?? null;
-    } catch {
-        return null;
-    }
+async function getObjectMetadata(objectKey) {
+    const r = await getR2Client().send(new HeadObjectCommand({
+        Bucket: getR2BucketName(), Key: objectKey,
+    }), { abortSignal: AbortSignal.timeout(30000) });
+    return { size: r.ContentLength, etag: r.ETag };
+}
+async function getObjectSize(objectKey) { return (await getObjectMetadata(objectKey))?.size ?? null; }
+
+// Only server-side Copy can write a final generation. The browser capability
+// always points at staging. Size is verified on the immutable copy, not on
+// a source that can still be changed by a live browser capability.
+async function copyToFinal(sourceKey, finalKey, contentType) {
+    const bucket = getR2BucketName();
+    await getR2Client().send(new CopyObjectCommand({ Bucket: bucket, Key: finalKey,
+        CopySource: `${bucket}/${sourceKey.split('/').map(encodeURIComponent).join('/')}`,
+        ContentType: contentType || 'application/octet-stream',
+        CacheControl: 'public, max-age=31536000, immutable', MetadataDirective: 'REPLACE',
+    }), { abortSignal: AbortSignal.timeout(30000) });
 }
 
 async function getPresignedDownloadUrl(objectKey, filename, { inline = false } = {}) {
@@ -114,9 +123,11 @@ async function createMaterialRecord(courseId, objectKey, filename, fileSize, con
 async function getMaterialsByCourse(courseId) {
     const pool = getPool();
     const [rows] = await pool.execute(
-        `SELECT material_id, course_id, filename, file_size, content_type, module_number, uploaded_by, created_at, updated_at
+        `SELECT material_id, course_id, filename, file_size, content_type, module_number, uploaded_by, created_at, updated_at,
+            CAST(batch_id AS CHAR) AS batch_id, item_index, batch_created_at
          FROM course_materials WHERE course_id = ?
-         ORDER BY CAST(module_number AS UNSIGNED) DESC, created_at DESC, filename ASC`,
+         ORDER BY CAST(module_number AS UNSIGNED) DESC, (batch_id IS NOT NULL) DESC,
+            batch_id DESC, item_index ASC, created_at DESC, material_id DESC`,
         [courseId]
     );
     return rows;
@@ -150,16 +161,22 @@ async function updateMaterial(materialId, { filename, module_number }) {
 
 async function deleteMaterial(materialId) {
     const pool = getPool();
-    // Fetch object_key before deleting
-    const [rows] = await pool.execute(
-        'SELECT object_key FROM course_materials WHERE material_id = ?',
-        [materialId]
-    );
-    if (rows.length === 0) return null;
-
-    await pool.execute('DELETE FROM course_materials WHERE material_id = ?', [materialId]);
-    await courseListCache.invalidate();
-    return rows[0].object_key;
+    const connection = await pool.getConnection();
+    let key = null;
+    try {
+        await connection.beginTransaction();
+        const [rows] = await connection.execute('SELECT object_key FROM course_materials WHERE material_id=? FOR UPDATE', [materialId]);
+        if (rows.length) {
+            key = rows[0].object_key;
+            await connection.execute('DELETE FROM course_materials WHERE material_id=?', [materialId]);
+            const [[remaining]]=await connection.execute('SELECT material_id FROM course_materials WHERE object_key=? LIMIT 1 FOR UPDATE',[key]);
+            if(!remaining)await deletionService.enqueueKey(key, { source: 'material_delete', connection });
+        }
+        await connection.commit();
+    } catch (error) { await connection.rollback(); throw error; }
+    finally { connection.release(); }
+    try { await courseListCache.invalidate(); } catch { console.warn('Material deletion committed; cache repair deferred.'); }
+    return key;
 }
 
 async function getCoursesWithMaterialCount(userId, hasAllCourseAccess) {
@@ -193,6 +210,8 @@ module.exports = {
     generateMaterialId,
     getPresignedUploadUrl,
     getObjectSize,
+    getObjectMetadata,
+    copyToFinal,
     getPresignedDownloadUrl,
     applyHeaders,
     createMaterialRecord,

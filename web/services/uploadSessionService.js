@@ -23,7 +23,8 @@ function generateUploadId() {
 
 // --- Stale upload timers ---
 //
-// Each active upload session has an in-process timer that fires 60 s
+// Video sessions have a 60 s timer; attachments get 5 min to tolerate
+// browser background-tab throttling. Each timer fires after inactivity
 // after the last heartbeat. The "last heartbeat" is the live value in
 // Redis (`uploadHeartbeatCache`); the DB column is a flushed view that
 // lags by up to one flush cycle and is only consulted on startup or
@@ -31,30 +32,36 @@ function generateUploadId() {
 //
 // On fire: `handleStaleUpload` confirms staleness via cache, then
 // branches on session.type — multipart abort for video, R2 key
-// deletion (with a 60 s buffer to let in-flight PUTs drain) for
-// attachment. Both flows mark the session 'aborted' in DB.
+// expiry-aware staging retirement for attachments. Attachment terminal
+// decisions and cleanup intents commit through their transactional arbiter.
 const staleTimers = new Map(); // uploadId -> timeoutId
+const staleTypes = new Map();
+const ATTACHMENT_STALE_TIMEOUT_MS = 5 * 60 * 1000;
 const STALE_TIMEOUT_MS = 60 * 1000; // 60 seconds
 // Buffer between server-side "stale" decision and R2 key removal for
 // attachments. Lets an in-flight PUT either land (and be deleted) or
 // fail (no-op delete) before the reaper touches the prefix.
 const ATTACHMENT_DELETE_BUFFER_MS = 60 * 1000;
 
-function startStaleUploadTimer(uploadId) {
+function startStaleUploadTimer(uploadId, type = staleTypes.get(uploadId) || 'video') {
     clearStaleUploadTimer(uploadId);
+    staleTypes.set(uploadId,type);
+    const timeoutMs=type==='attachment'?ATTACHMENT_STALE_TIMEOUT_MS:STALE_TIMEOUT_MS;
     const timerId = backgroundTasks.timeout(async () => {
         staleTimers.delete(uploadId);
         try {
-            await handleStaleUpload(uploadId);
+            await handleStaleUpload(uploadId,timeoutMs);
         } catch (err) {
-            console.error(`Stale upload timer failed for ${uploadId}:`, err.message);
+            console.error(`Stale upload timer failed for ${uploadId}:`, err.code || err.name);
+            startStaleUploadTimer(uploadId);
         }
-    }, STALE_TIMEOUT_MS);
+    }, timeoutMs);
     timerId?.unref?.();
     staleTimers.set(uploadId, timerId);
 }
 
 function clearStaleUploadTimer(uploadId) {
+    staleTypes.delete(uploadId);
     const existing = staleTimers.get(uploadId);
     if (existing) {
         backgroundTasks.cancel(existing);
@@ -68,24 +75,30 @@ function clearStaleUploadTimer(uploadId) {
  * Branches on session.type: 'video' → multipart abort, 'attachment' →
  * enqueue R2 key for deletion with a 60 s buffer.
  */
-async function handleStaleUpload(uploadId) {
+async function handleStaleUpload(uploadId, timeoutMs = STALE_TIMEOUT_MS) {
     // Re-read live heartbeat from Redis. A late heartbeat could have
     // landed between the timer being scheduled and now — in which case
     // the session is not actually stale.
     const lastHeartbeatMs = await uploadHeartbeatCache.getLastHeartbeat(uploadId);
-    if (lastHeartbeatMs && Date.now() - lastHeartbeatMs < STALE_TIMEOUT_MS) {
+    if (lastHeartbeatMs && Date.now() - lastHeartbeatMs < timeoutMs) {
+        if (!staleTimers.has(uploadId)) startStaleUploadTimer(uploadId);
         return; // Fresh heartbeat — not stale.
     }
 
     const pool = getPool();
     const [rows] = await pool.execute(
         `SELECT type, r2_upload_id, object_key FROM upload_sessions
-         WHERE upload_id = ? AND status = 'active'`,
+         WHERE upload_id = ? AND (status = 'active' OR (type='attachment' AND status='completing'))`,
         [uploadId]
     );
-    if (rows.length === 0) return; // Already terminal.
+    if (rows.length === 0) { clearStaleUploadTimer(uploadId); return; } // Already terminal.
 
     const session = rows[0];
+    if (session.type === 'attachment') {
+        const result = await require('./attachmentUploadService').abortUpload(uploadId,null,{system:true,staleOnly:true,source:'attachment_stale'});
+        if (['active','completing'].includes(result.state)) startStaleUploadTimer(uploadId,'attachment');
+        return;
+    }
     console.log(`Stale upload timer: aborting ${session.type} session ${uploadId}`);
 
     await markAborted(uploadId);
@@ -129,7 +142,8 @@ async function resetStaleUploads() {
     const [candidates] = await pool.execute(
         `SELECT upload_id, type, r2_upload_id, object_key FROM upload_sessions
          WHERE status = 'active'
-         AND last_heartbeat < DATE_SUB(NOW(), INTERVAL 60 SECOND)`
+         AND ((type='video' AND last_heartbeat < DATE_SUB(NOW(), INTERVAL 60 SECOND))
+           OR (type='attachment' AND last_heartbeat < DATE_SUB(NOW(), INTERVAL 300 SECOND)))`
     );
 
     const stale = [];
@@ -140,14 +154,19 @@ async function resetStaleUploads() {
         } catch {
             // Redis unreachable — fall back to the DB's verdict.
         }
-        if (live !== null && Date.now() - live < STALE_MS) {
-            console.log(`Startup: keeping ${session.type} upload ${session.upload_id} — cache heartbeat is live`);
+        if ((session.type==='attachment' && live===null) || (live !== null && Date.now() - live < (session.type==='attachment'?ATTACHMENT_STALE_TIMEOUT_MS:STALE_MS))) {
+            console.log(`Startup: keeping ${session.type} upload ${session.upload_id} — ${live===null?'cache recovery grace':'cache heartbeat is live'}`);
             continue;
         }
         stale.push(session);
     }
 
     for (const session of stale) {
+        if (session.type === 'attachment') {
+            try { await require('./attachmentUploadService').abortUpload(session.upload_id,null,{system:true,staleOnly:true,source:'attachment_stale_boot'}); }
+            catch { startStaleUploadTimer(session.upload_id,'attachment'); }
+            continue;
+        }
         console.log(`Startup: aborting stale ${session.type} upload ${session.upload_id}`);
         await pool.execute(
             `UPDATE upload_sessions SET status = 'aborted' WHERE upload_id = ? AND status = 'active'`,
@@ -170,8 +189,9 @@ async function resetStaleUploads() {
     // Restart timers for still-active sessions (so the in-process
     // stale detector takes over from here).
     const [active] = await pool.execute(
-        `SELECT upload_id, type, created_by FROM upload_sessions WHERE status = 'active'`
+        `SELECT upload_id, type, created_by FROM upload_sessions WHERE status = 'active' OR (type='attachment' AND status='completing')`
     );
+    require('./attachmentStagingGC').start();
     for (const session of active) {
         // Re-seed the Redis cache so live-heartbeat reads work even
         // after a Redis-cold boot. Use DB-stored last_heartbeat as
@@ -180,7 +200,7 @@ async function resetStaleUploads() {
             userId: session.created_by,
             type: session.type,
         });
-        startStaleUploadTimer(session.upload_id);
+        startStaleUploadTimer(session.upload_id,session.type);
     }
 }
 
@@ -208,8 +228,8 @@ async function createSession({ type, uploadId, videoId, courseId, title, module_
          originalFilename, fileSizeBytes, totalParts || null, idBuf(createdBy), type]
     );
     // Seed Redis so subsequent heartbeats never touch DB.
+    startStaleUploadTimer(uploadId,type);
     await uploadHeartbeatCache.init(uploadId, { userId: createdBy, type });
-    startStaleUploadTimer(uploadId);
 }
 
 async function getSession(uploadId) {
@@ -226,11 +246,26 @@ async function getSession(uploadId) {
  * tick) and returns whether the session is still alive. Restarts the
  * in-process stale timer on success.
  */
-async function heartbeat(uploadId, userId) {
-    const accepted = await uploadHeartbeatCache.recordHeartbeat(uploadId, userId);
-    if (accepted) {
-        startStaleUploadTimer(uploadId);
+async function heartbeat(uploadId, userId, type) {
+    let timerType=type || staleTypes.get(uploadId) || 'video';
+    let accepted = await uploadHeartbeatCache.recordHeartbeat(uploadId, userId);
+    if (!accepted) {
+        // Redis eviction/restart is not a terminal upload decision. SQL retains
+        // the owner and state; reseed only a still-live upload for that owner.
+        const session = await getSession(uploadId);
+        const owner = session && (Buffer.isBuffer(session.created_by) ? session.created_by.toString('hex') : String(session.created_by));
+        if (!session || owner !== String(userId) || !['active','completing'].includes(session.status)) return false;
+        timerType=session.type;
+        startStaleUploadTimer(uploadId,timerType);
+        await uploadHeartbeatCache.init(uploadId, { userId, type: session.type });
+        const current = await getSession(uploadId);
+        if (!current || !['active','completing'].includes(current.status)) {
+            await uploadHeartbeatCache.clearHeartbeat(uploadId);
+            return false;
+        }
+        accepted = true;
     }
+    if (accepted) startStaleUploadTimer(uploadId,timerType);
     return accepted;
 }
 
@@ -332,23 +367,7 @@ async function markAborted(uploadId) {
  * multipart-abort handling.
  */
 async function abortAttachmentSession(uploadId) {
-    const pool = getPool();
-    const [rows] = await pool.execute(
-        `SELECT object_key, status FROM upload_sessions
-         WHERE upload_id = ? AND type = 'attachment'`,
-        [uploadId]
-    );
-    if (rows.length === 0) return null;
-    const { object_key, status } = rows[0];
-
-    if (status === 'active' || status === 'completing') {
-        await markAborted(uploadId);
-    }
-    await deletionService.enqueueKey(object_key, {
-        source: 'attachment_abort',
-        execute_at: new Date(Date.now() + ATTACHMENT_DELETE_BUFFER_MS),
-    });
-    return object_key;
+    return require('./attachmentUploadService').abortUpload(uploadId,null,{system:true});
 }
 
 module.exports = {
@@ -364,4 +383,6 @@ module.exports = {
     markAborted,
     abortAttachmentSession,
     resetStaleUploads,
+    startStaleUploadTimer,
+    clearStaleUploadTimer,
 };

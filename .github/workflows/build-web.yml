@@ -32,11 +32,16 @@ jobs:
       - run: npm run test:shutdown
       - run: npm run test:deletion
       - run: npm run test:posters
+      - run: npm run test:materials
+      - run: npm run test:materials:db
+        env:
+          VS_TEST_DOCKER_CONTEXT: default
       - run: npm run test:deletion:db
         env:
           VS_TEST_DOCKER_CONTEXT: default
       - run: npm run test:sessions
       - run: npm run check:db
+      - run: npm run check:schema
       - run: npm run test:sso-roles:db
         env:
           VS_TEST_DOCKER_CONTEXT: default

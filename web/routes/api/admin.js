@@ -298,6 +298,8 @@ router.get('/admin/courses/:courseId/materials', requireAuth, checkPermission('m
             moduleLabel: course.module_label,
             materials: materials.map(m => ({
                 material_id: m.material_id,
+                batch_id: m.batch_id == null ? null : String(m.batch_id),
+                item_index: m.item_index ?? null,
                 filename: m.filename,
                 file_size: m.file_size,
                 content_type: m.content_type,

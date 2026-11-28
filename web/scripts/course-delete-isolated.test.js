@@ -93,10 +93,10 @@ test('course deletion atomically commits native MariaDB cleanup intents and fenc
             const pending=api.deleteCourse(12);await entered.promise;
             try {assert.deepEqual(await counts(),{courses:1,videos:2,pending:0});}
             finally {release.resolve();}
-            await pending;assert.deepEqual(await counts(),{courses:0,videos:0,pending:6});
+            await pending;assert.deepEqual(await counts(),{courses:0,videos:0,pending:7});
             const [rows]=await pool.query('SELECT mode,target,hashed_video_id,TIMESTAMPDIFF(SECOND,(SELECT MIN(execute_at) FROM pending_deletes),execute_at) AS delay FROM pending_deletes');
             assert.equal(rows.find(r=>r.target===hashB+'/').delay,120);
-            assert.equal(rows.find(r=>r.mode==='key').delay,60);
+            assert.equal(rows.find(r=>r.mode==='key').delay,3720);
             assert.equal(rows.find(r=>r.target==='posters/12/').delay,120);
             assert.equal(rows.find(r=>r.target===hashA+'/').hashed_video_id,hashA);
         });
@@ -111,7 +111,7 @@ test('course deletion atomically commits native MariaDB cleanup intents and fenc
                 await delay(70);assert.equal(settled,false,'child insert did not wait for parent lock');
                 release.resolve();await removing;
                 const error=await inserting;assert.equal(error?.code,'ER_NO_REFERENCED_ROW_2');
-                assert.deepEqual(await counts(),{courses:0,videos:0,pending:6});
+                assert.deepEqual(await counts(),{courses:0,videos:0,pending:7});
             } finally {release.resolve();writer.release();}
         });
         await t.test('locked child snapshot prevents an unplanned source replacement during deletion',async()=>{
@@ -139,7 +139,7 @@ test('course deletion atomically commits native MariaDB cleanup intents and fenc
                 const leasing=writer.execute("UPDATE processing_queue SET status='leased',job_id='NewLease0001' WHERE video_id=1 AND status='queued'").then(x=>{settled=true;return x;});
                 await delay(70);assert.equal(settled,false,'queued row was not included in the locking read');
                 release.resolve();await removing;const [result]=await leasing;assert.equal(result.affectedRows,0);
-                assert.deepEqual(await counts(),{courses:0,videos:0,pending:6});
+                assert.deepEqual(await counts(),{courses:0,videos:0,pending:7});
                 const [rows]=await pool.query('SELECT target,TIMESTAMPDIFF(SECOND,(SELECT MIN(execute_at) FROM pending_deletes),execute_at) AS delay FROM pending_deletes');
                 assert.equal(rows.find(r=>r.target===hashA+'/').delay,0);
                 assert.equal(rows.find(r=>r.target===hashB+'/').delay,120);
@@ -162,15 +162,15 @@ test('course deletion atomically commits native MariaDB cleanup intents and fenc
         });
         await t.test('cache failure after native commit cannot lose the cleanup plan or turn deletion into a retry',async()=>{
             await seed();const api=service({cacheFailure:true});await api.deleteCourse(12);
-            assert.deepEqual(await counts(),{courses:0,videos:0,pending:6});assert.equal(api.errors.length,1);
-            await api.deleteCourse(12);assert.deepEqual(await counts(),{courses:0,videos:0,pending:6});
+            assert.deepEqual(await counts(),{courses:0,videos:0,pending:7});assert.equal(api.errors.length,1);
+            await api.deleteCourse(12);assert.deepEqual(await counts(),{courses:0,videos:0,pending:7});
         });
         await t.test('lost commit response leaves an atomic result and clears only refillable metadata',async()=>{
             await seed();const api=service({lostCommitReply:true});
             await assert.rejects(api.deleteCourse(12),/synthetic_lost_commit_reply/);
-            assert.deepEqual(await counts(),{courses:0,videos:0,pending:6});
+            assert.deepEqual(await counts(),{courses:0,videos:0,pending:7});
             assert.deepEqual(api.effects.sort(),['course','course-list','videos']);
-            const retry=service();await retry.deleteCourse(12);assert.deepEqual(retry.effects.sort(),['course','course-list']);assert.equal((await counts()).pending,6);
+            const retry=service();await retry.deleteCourse(12);assert.deepEqual(retry.effects.sort(),['course','course-list']);assert.equal((await counts()).pending,7);
         });
     } finally {dbModule.getPool=previousGetPool;await pool.end();}
 });

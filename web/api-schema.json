@@ -94,6 +94,157 @@
             "type": "string"
           }
         }
+      },
+      "AttachmentBatchItem": {
+        "type": "object",
+        "required": [
+          "itemIndex",
+          "clientId",
+          "state",
+          "filename",
+          "fileSize",
+          "contentType",
+          "moduleNumber"
+        ],
+        "properties": {
+          "itemIndex": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 49
+          },
+          "clientId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "queued",
+              "active",
+              "completing",
+              "completed",
+              "aborted"
+            ]
+          },
+          "uploadId": {
+            "type": "string",
+            "nullable": true
+          },
+          "attemptId": {
+            "type": "string",
+            "format": "uuid",
+            "nullable": true
+          },
+          "materialId": {
+            "type": "integer",
+            "nullable": true
+          },
+          "filename": {
+            "type": "string"
+          },
+          "fileSize": {
+            "type": "integer"
+          },
+          "contentType": {
+            "type": "string"
+          },
+          "moduleNumber": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string",
+            "nullable": true,
+            "enum": [
+              null,
+              "cancelled",
+              "failed",
+              "expired"
+            ]
+          }
+        }
+      },
+      "AttachmentBatch": {
+        "type": "object",
+        "required": [
+          "batchId",
+          "courseId",
+          "requestId",
+          "cancelVersion",
+          "items"
+        ],
+        "properties": {
+          "batchId": {
+            "type": "string",
+            "pattern": "^[1-9][0-9]*$"
+          },
+          "courseId": {
+            "type": "integer"
+          },
+          "requestId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "cancelVersion": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "items": {
+            "type": "array",
+            "maxItems": 50,
+            "items": {
+              "$ref": "#/components/schemas/AttachmentBatchItem"
+            }
+          }
+        }
+      },
+      "AttachmentAttempt": {
+        "type": "object",
+        "required": [
+          "state",
+          "uploadId"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "active",
+              "completing",
+              "completed",
+              "aborted"
+            ]
+          },
+          "uploadId": {
+            "type": "string"
+          },
+          "materialId": {
+            "type": "integer",
+            "nullable": true
+          },
+          "uploadUrl": {
+            "type": "string"
+          },
+          "contentType": {
+            "type": "string"
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "retryAfterMs": {
+            "type": "integer"
+          },
+          "reason": {
+            "type": "string",
+            "nullable": true,
+            "enum": [
+              null,
+              "cancelled",
+              "failed",
+              "expired"
+            ]
+          }
+        }
       }
     }
   },
@@ -1072,7 +1223,7 @@
         ],
         "responses": {
           "200": {
-            "description": "{ courseCode, courseName, moduleLabel, materials:[...] }"
+            "description": "Course metadata and materials with material_id, batch_id (decimal string or null), item_index (integer or null), filename, file_size, content_type, module_number, uploaded_by, created_at. Batch/item order is stable across completion and retry."
           },
           "401": {
             "description": "Not authenticated",
@@ -5692,7 +5843,7 @@
         ],
         "responses": {
           "200": {
-            "description": "{ courseCode, courseName, moduleLabel, materials:[{material_id,filename,file_size,content_type,module_number,uploaded_by,created_at}] }."
+            "description": "Course metadata and materials with material_id, batch_id (decimal string or null), item_index (integer or null), filename, file_size, content_type, module_number, uploaded_by, created_at. Batch/item order is stable across completion and retry."
           },
           "401": {
             "description": "Not authenticated.",
@@ -5847,7 +5998,7 @@
           "materials"
         ],
         "operationId": "heartbeatMaterialUpload",
-        "summary": "Keep an in-flight attachment upload session alive (Redis-only, no DB write). Client stops on 404.",
+        "summary": "Refresh an owned attachment attempt; SQL fallback repairs missing Redis metadata. Attachment inactivity grace is five minutes.",
         "security": [
           {
             "sessionCookie": []
@@ -5889,7 +6040,7 @@
             }
           },
           "404": {
-            "description": "Session not found, terminal, or owned by a different user.",
+            "description": "Unknown/unowned attempt, or typed terminal state: UPLOAD_ABORTED/UPLOAD_COMPLETED. A bare or untyped 404 is not proof that bytes were not accepted.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5907,6 +6058,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Heartbeat state is temporarily unavailable; retry or reconcile."
           }
         }
       }
@@ -5917,7 +6071,7 @@
           "materials"
         ],
         "operationId": "completeMaterialUpload",
-        "summary": "Finalize an attachment upload: re-stamps R2 object headers, verifies the course still exists, and inserts the course_materials row. Returns 410 (with R2 cleanup) if the course was deleted mid-upload.",
+        "summary": "Copy into a unique final candidate, verify that immutable candidate, and atomically publish one material plus its durable receipt. Replays preserve the accepted result.",
         "security": [
           {
             "sessionCookie": []
@@ -5935,7 +6089,7 @@
           }
         ],
         "requestBody": {
-          "required": true,
+          "required": false,
           "content": {
             "application/json": {
               "schema": {
@@ -5943,7 +6097,7 @@
                 "properties": {
                   "module_number": {
                     "type": "string",
-                    "description": "Optional module override recorded on the material row; ignored unless a string."
+                    "description": "Legacy upload metadata only. New batch items use their immutable reserved metadata."
                   }
                 },
                 "additionalProperties": false
@@ -5953,7 +6107,14 @@
         },
         "responses": {
           "200": {
-            "description": "{ materialId } — the created course_materials row id."
+            "description": "Durable completed receipt.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AttachmentAttempt"
+                }
+              }
+            }
           },
           "401": {
             "description": "Not authenticated.",
@@ -5976,7 +6137,7 @@
             }
           },
           "404": {
-            "description": "Session not found, wrong type, wrong owner, or not in active/completing state.",
+            "description": "Unknown or unowned attachment upload.",
             "content": {
               "application/json": {
                 "schema": {
@@ -6004,6 +6165,56 @@
                 }
               }
             }
+          },
+          "202": {
+            "description": "Another bounded finalizer is active; retry/reconcile after retryAfterMs.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AttachmentAttempt"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Attempt aborted or superseded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Verified object size is invalid.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Object definitively missing.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Temporary storage/confirmation failure, or legacy-client FINALIZATION_BUSY; preserve the attempt and reconcile. Post-commit cache failure does not turn an accepted receipt into failure.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -6014,7 +6225,7 @@
           "materials"
         ],
         "operationId": "abortMaterialUpload",
-        "summary": "Cancel an in-flight attachment upload: marks the session aborted and enqueues the R2 object for deletion with a buffer.",
+        "summary": "Cancel an owned unfinished attempt atomically with its cleanup intent. An accepted material is preserved and its completed receipt returned.",
         "security": [
           {
             "sessionCookie": []
@@ -6032,9 +6243,6 @@
           }
         ],
         "responses": {
-          "204": {
-            "description": "Upload aborted."
-          },
           "401": {
             "description": "Not authenticated.",
             "content": {
@@ -6071,6 +6279,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "Aborted or already-completed receipt.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AttachmentAttempt"
                 }
               }
             }
@@ -7428,6 +7646,656 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "/api/materials/courses/{courseId}/batches": {
+      "post": {
+        "tags": [
+          "materials"
+        ],
+        "operationId": "prepareAttachmentBatch",
+        "summary": "Reserve an ordered batch of up to 50 files. Creates no active transfers; requestId is idempotent for the same metadata.",
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ],
+        "x-permission": "uploadAttachments",
+        "parameters": [
+          {
+            "name": "courseId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current durable result; retries return the same receipt.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AttachmentBatch"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission or course enrollment denied.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Course, batch or owned upload not found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Metadata, cancellation version or attempt conflict.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Temporary failure; reconcile or retry the same operation identity.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "requestId",
+                  "files"
+                ],
+                "properties": {
+                  "requestId": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "files": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 50,
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "clientId",
+                        "filename",
+                        "fileSize",
+                        "module_number"
+                      ],
+                      "properties": {
+                        "clientId": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 64
+                        },
+                        "filename": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 255
+                        },
+                        "fileSize": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "maximum": 104857600
+                        },
+                        "contentType": {
+                          "type": "string",
+                          "maxLength": 100
+                        },
+                        "module_number": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 20
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/materials/batches/{batchId}": {
+      "get": {
+        "tags": [
+          "materials"
+        ],
+        "operationId": "getAttachmentBatch",
+        "summary": "Read the owned batch and per-item completion receipts.",
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ],
+        "x-permission": "uploadAttachments",
+        "parameters": [
+          {
+            "name": "batchId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[1-9][0-9]*$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current durable result; retries return the same receipt.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AttachmentBatch"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission or course enrollment denied.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Course, batch or owned upload not found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Metadata, cancellation version or attempt conflict.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Temporary failure; reconcile or retry the same operation identity.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/materials/batches/{batchId}/items/{itemIndex}/start": {
+      "post": {
+        "tags": [
+          "materials"
+        ],
+        "operationId": "startAttachmentAttempt",
+        "summary": "Lazily activate one file; replaying attemptId returns its existing transfer or terminal result.",
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ],
+        "x-permission": "uploadAttachments",
+        "parameters": [
+          {
+            "name": "batchId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[1-9][0-9]*$"
+            }
+          },
+          {
+            "name": "itemIndex",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 49
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current durable result; retries return the same receipt.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AttachmentAttempt"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission or course enrollment denied.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Course, batch or owned upload not found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Metadata, cancellation version or attempt conflict.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Temporary failure; reconcile or retry the same operation identity.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Completion is already being checked.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AttachmentAttempt"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "attemptId",
+                  "cancelVersion"
+                ],
+                "properties": {
+                  "attemptId": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "cancelVersion": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/materials/batches/{batchId}/cancel": {
+      "post": {
+        "tags": [
+          "materials"
+        ],
+        "operationId": "cancelAttachmentBatch",
+        "summary": "Cancel unfinished items and advance the cancellation version to fence delayed starts. Completed receipts are retained.",
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ],
+        "x-permission": "uploadAttachments",
+        "parameters": [
+          {
+            "name": "batchId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[1-9][0-9]*$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current durable result; retries return the same receipt.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AttachmentBatch"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission or course enrollment denied.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Course, batch or owned upload not found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Metadata, cancellation version or attempt conflict.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Temporary failure; reconcile or retry the same operation identity.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "requestId",
+                  "cancelVersion"
+                ],
+                "properties": {
+                  "requestId": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "cancelVersion": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/materials/uploads/{uploadId}": {
+      "get": {
+        "tags": [
+          "materials"
+        ],
+        "operationId": "getAttachmentUploadStatus",
+        "summary": "Reconcile the owned upload without repeating storage writes.",
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ],
+        "x-permission": "uploadAttachments",
+        "parameters": [
+          {
+            "name": "uploadId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current durable result; retries return the same receipt.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AttachmentAttempt"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission or course enrollment denied.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Course, batch or owned upload not found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Metadata, cancellation version or attempt conflict.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Temporary failure; reconcile or retry the same operation identity.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/sso/client-key": {
+      "get": {
+        "tags": [
+          "sso-admin"
+        ],
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ],
+        "x-permission": "manageSite",
+        "operationId": "getSsoClientKey",
+        "summary": "Read current OIDC client signing-key status. Requires manageSite and the configured settings step-up policy.",
+        "responses": {
+          "200": {
+            "description": "Current client signing-key status."
+          },
+          "401": {
+            "description": "Authentication required."
+          },
+          "403": {
+            "description": "Permission or configured step-up required."
+          },
+          "503": {
+            "description": "Client key information unavailable."
           }
         }
       }

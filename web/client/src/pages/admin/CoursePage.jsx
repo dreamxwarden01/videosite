@@ -1,3 +1,4 @@
+import { sortMaterials } from '../../utils/materialOrder';
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useParams, useNavigate, useSearchParams, useOutletContext, Link } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
@@ -327,16 +328,23 @@ export default function CoursePage() {
 
   // Silent materials refetch — used after an upload / edit (forced; bypasses the
   // once-per-course guard so a mutation always re-reads the list).
+  const materialReloadSequence = useRef(0);
   const reloadMaterials = useCallback(async () => {
-    const reqCourse = courseId;
-    const { data, ok } = await apiGet(`/api/admin/courses/${courseId}/materials`);
-    if (currentRef.current.courseId !== reqCourse) return;
-    if (markGone(data)) return;
-    if (!ok || !data) return;
-    setMaterials((prev) => mergeRows(prev, data.materials || []));
-    setCourse((prev) => mergeCourse(prev, { id: courseId, code: data.courseCode, name: data.courseName, moduleLabel: data.moduleLabel }));
-    setMLoadedCourse(courseId);
-  }, [courseId]);
+    const reqCourse = courseId, sequence = ++materialReloadSequence.current;
+    const current = () => currentRef.current.courseId === reqCourse && sequence === materialReloadSequence.current;
+    try {
+      const { data, ok } = await apiGet(`/api/admin/courses/${courseId}/materials`);
+      if (!current() || markGone(data)) return;
+      if (!ok || !data) throw new Error('materials_refresh_failed');
+      setMaterials((prev) => mergeRows(prev, data.materials || []));
+      setCourse((prev) => mergeCourse(prev, { id: courseId, code: data.courseCode, name: data.courseName, moduleLabel: data.moduleLabel }));
+      setMLoadedCourse(courseId);
+    } catch {
+      // Closing a batch with an uncertain result must stay possible while offline.
+      // Keep the last list and give the user a path to reconcile it later.
+      if (current()) showToast('Could not refresh materials. Reload the page to check the latest uploads.');
+    }
+  }, [courseId, showToast]);
 
   // Materials: fetched exactly once per course (the ref guards re-fetch on a
   // videos↔materials toggle). Gated on plain `ready` — the whole list comes back
@@ -399,22 +407,8 @@ export default function CoursePage() {
 
   // Materials come back whole, so their sort is applied here (client-side); videos
   // arrive already sorted by the server. Default key order mirrors the student
-  // list: module_number → created_at → id, direction applied, NULL module last.
-  const sortedMaterials = useMemo(() => {
-    if (!materials) return materials;
-    const s = sort.dir === 'desc' ? -1 : 1;
-    const mn = (m) => { const n = parseInt(m.module_number, 10); return Number.isNaN(n) ? null : n; };
-    const byModule = (a, b) => {
-      const wa = mn(a), wb = mn(b);
-      if (wa == null && wb == null) return 0;
-      if (wa == null) return 1;
-      if (wb == null) return -1;
-      return (wa - wb) * s;
-    };
-    const byDate = (a, b) => (((a.created_at || '') < (b.created_at || '') ? -1 : (a.created_at || '') > (b.created_at || '') ? 1 : 0)) * s;
-    const byId = (a, b) => (a.material_id - b.material_id) * s;
-    return materials.slice().sort((a, b) => byModule(a, b) || byDate(a, b) || byId(a, b));
-  }, [materials, sort.dir]);
+  // list: module direction, then newest batch first and submitted order; legacy rows retain time/id ordering.
+  const sortedMaterials = useMemo(() => sortMaterials(materials, { dir: sort.dir }), [materials, sort.dir]);
 
   const vCountReady = vLoadedCourse === courseId;
   const mCountReady = mLoadedCourse === courseId;

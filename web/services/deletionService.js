@@ -86,6 +86,52 @@ async function hasPendingForHash(hashedVideoId) {
     return rows.length > 0;
 }
 
+// Fence attachment candidates before any destructive request. Accepting a
+// candidate atomically removes its UNCLAIMED cleanup row; once this marker is
+// set, that finalizer must roll back. No SQL lock is held across R2 requests.
+async function claimAttachmentDeletion(row) {
+    const isFinal = row.target?.startsWith('attachments/');
+    const isStaging = row.target?.startsWith('attachment-staging/');
+    if (!isFinal && !isStaging) return 'ready';
+    if (!['key', 'prefix'].includes(row.mode)) throw new Error('InvalidAttachmentDeleteMode');
+    const pool = getPool();
+    const [pending] = await pool.execute('SELECT id FROM pending_deletes WHERE id=? AND execute_at<=NOW()', [row.id]);
+    if (!pending.length) return 'gone';
+    const match = row.mode === 'key' ? 'object_key = ?' : 'LEFT(object_key, CHAR_LENGTH(?)) = ?';
+    const args = row.mode === 'key' ? [row.target] : [row.target, row.target];
+    async function liveReason() {
+        // A duplicate legacy reference or a stale cleanup intent must never
+        // destroy an attachment that remains in the material directory.
+        const [materials] = await pool.execute(`SELECT material_id FROM course_materials WHERE ${match} LIMIT 1`, args);
+        if (materials.length) return 'LIVE_MATERIAL_REFERENCE';
+        if (isStaging) {
+            const [sessions] = await pool.execute(`SELECT upload_id FROM upload_sessions
+                WHERE type='attachment' AND status IN ('active','completing') AND ${match} LIMIT 1`, args);
+            if (sessions.length) return 'LIVE_ATTACHMENT_ATTEMPT';
+        }
+        return null;
+    }
+    async function defer(reason) {
+        await pool.execute(`UPDATE pending_deletes SET execute_at=DATE_ADD(NOW(),INTERVAL 300 SECOND),
+            last_error=? WHERE id=?`, [JSON.stringify({ phase: 'guard', code: reason }), row.id]);
+        emit({ component: 'r2_deletion', event: 'row_guarded', row_id: String(row.id), mode: row.mode,
+            target_hash: hash(row.target), reason });
+        return 'deferred';
+    }
+    let reason = await liveReason();
+    if (reason) return defer(reason);
+    // UPDATE serializes with the finalizer's conditional DELETE. A stale queue
+    // snapshot whose row was already accepted is not permission to delete R2.
+    await pool.execute(`UPDATE pending_deletes SET claimed_at=COALESCE(claimed_at,NOW(6))
+        WHERE id=? AND execute_at<=NOW()`, [row.id]);
+    const [claimed] = await pool.execute(`SELECT id FROM pending_deletes
+        WHERE id=? AND claimed_at IS NOT NULL AND execute_at<=NOW()`, [row.id]);
+    if (!claimed.length) return 'gone';
+    reason = await liveReason();
+    if (reason) return defer(reason);
+    return 'ready';
+}
+
 // --- R2 operations ---
 
 /**
@@ -233,10 +279,11 @@ async function drainReaper() {
 
 /**
  * Run one row through up to MAX_ATTEMPTS_PER_TURN attempts.
- * Returns true on success (row was deleted from DB), false on retained failure
+ * Returns true on success or deliberate guard deferral, false on retained failure
  * or shutdown. Permanent failures stop retries early and remain visible.
  */
 async function processRow(bucket, row) {
+    if (await claimAttachmentDeletion(row) !== 'ready') return true;
     const pool = getPool();
     let lastErr = null;
     let attempts = 0;
@@ -334,6 +381,7 @@ module.exports = {
     enqueueKey,
     enqueuePrefix,
     hasPendingForHash,
+    claimAttachmentDeletion,
     runReaper,
     startReaper,
     stopReaper,
