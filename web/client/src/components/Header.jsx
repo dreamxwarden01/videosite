@@ -42,9 +42,7 @@ export default function Header({ onBrand }) {
   return (
     <header className="vs-topbar">
       <Link to="/" className="vs-brand" onClick={() => { clearCoursePages(); onBrand?.(); refresh?.(); }}>
-        <span className="vs-brand-mark" aria-hidden="true">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z" /></svg>
-        </span>
+        <img className="vs-brand-mark" src="/brand/videosite.svg" width="27" height="27" alt="" aria-hidden="true" />
         <span className="vs-brand-name">{siteName}</span>
       </Link>
       {user && (
