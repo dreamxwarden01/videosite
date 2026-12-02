@@ -32,6 +32,7 @@ jobs:
       - run: npm run test:shutdown
       - run: npm run test:deletion
       - run: npm run test:posters
+      - run: npm run test:course-list
       - run: npm run test:materials
       - run: npm run test:materials:db
         env:

@@ -21,6 +21,7 @@
     "test:deletion": "node --test scripts/deletion-reaper.test.js scripts/r2-request-log.test.js scripts/course-delete-atomic.test.js scripts/video-delete-atomic.test.js scripts/r2-orphan-audit.test.js",
     "test:deletion:db": "node scripts/run-deletion-tests.mjs",
     "test:posters": "node --test scripts/poster-metadata.test.js scripts/poster-state.test.js scripts/poster-token-format.test.js scripts/worker-identity-format.test.js scripts/poster-route-metadata.test.js client/src/services/posterLoader.test.js",
+    "test:course-list": "node --test client/src/services/courseList.test.js",
     "test:materials": "node --test scripts/attachment-batch.test.js client/src/utils/materialOrder.test.js client/src/utils/materialUploadDraft.test.js client/src/utils/materialQueueMotion.test.js client/src/utils/fileDrop.test.js client/src/services/materialBatchController.test.js client/src/services/uploadHeartbeatController.test.js client/src/services/uploadTransport.test.js",
     "test:materials:db": "node scripts/run-attachment-batch-tests.mjs"
   },

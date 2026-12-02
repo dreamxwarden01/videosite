@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useRef, useMemo } from 'react';
 import { Outlet, useLocation } from 'react-router-dom';
 import Header from './Header';
 import Sidebar from './Sidebar';
@@ -6,37 +6,11 @@ import PlaybackDisabledBanner from './PlaybackDisabledBanner';
 import { useAuth } from '../context/AuthContext';
 import { apiGet } from '../api';
 import { slideDirection } from '../utils/navSlide';
-
-// Refetch reconcile (mirrors the admin CoursePage mergeRows idiom): when a
-// refetch returns the same data, hand setCourses an Object.is-equal value so
-// React bails and nothing re-renders. Two courses are "equal" on the fields the
-// sidebar actually renders — anything else (add/remove/rename/new video) is a
-// real change worth a re-render.
-function coursesEqual(a, b) {
-  return a.course_id === b.course_id
-    && a.course_code === b.course_code
-    && a.course_name === b.course_name
-    && a.module_label === b.module_label
-    && a.video_count === b.video_count
-    && (a.last_video_at || null) === (b.last_video_at || null);
-}
-// A different length means a course was added or removed — return `next` wholesale.
-// Otherwise keep the PREVIOUS object for every unchanged course, and return the
-// PREVIOUS array reference when nothing changed at all (Object.is no-op → no render).
-function mergeCourseList(prev, next) {
-  if (!Array.isArray(prev) || prev.length !== next.length) return next;
-  let changed = false;
-  const merged = next.map((c, i) => {
-    if (coursesEqual(prev[i], c)) return prev[i];
-    changed = true;
-    return c;
-  });
-  return changed ? merged : prev;
-}
+import { createCourseListRefresh, shouldRefreshCourseList } from '../services/courseList';
 
 // Whole-site shell (account-portal style): a top bar (brand + avatar menu) over
 // a body of [drill-in sidebar | content]. The sidebar's Courses pane is fed the
-// enrolled-course list, refetched on first load and on every revisit to home so
+// enrolled-course list, refetched on first load, return home or exit from admin so
 // a course deactivated/deleted in admin drops out of the sidebar. The list (and
 // its refetcher) are shared with the content via outlet context. Which sidebar
 // pane shows is derived from the route (/admin/*).
@@ -45,34 +19,29 @@ export default function AppShell() {
   const { user } = useAuth();
   const [courses, setCourses] = useState(null); // null = loading
 
-  // Stable identity (empty deps) so the effect below doesn't re-run every render —
-  // an unstable fetcher there would be an infinite fetch loop. A network-failed
-  // REFETCH keeps the current sidebar; only the very first load resolves to [].
-  const refreshCourses = useCallback(() => {
-    // A failed refetch must NOT wipe a good sidebar. api.js resolves an HTTP
-    // error as { ok:false } WITHOUT throwing (a transient 5xx, or a Cloudflare
-    // WAF 403 with an HTML body → data:null), so the success and failure paths
-    // both live in .then; only a genuine first load (prev===null) may fall to [].
-    const keepOrEmpty = prev => (prev === null ? [] : prev);
-    apiGet('/api/courses')
-      .then(({ data, ok }) => setCourses(prev =>
-        ok && data?.courses ? mergeCourseList(prev, data.courses) : keepOrEmpty(prev)))
-      .catch(() => setCourses(keepOrEmpty));
-  }, []);
-
-  // Fetch on first mount (any route), then refetch only when we land back on
-  // home — the false->true transition of `atHome` catches "← back to courses"
-  // and any nav home after admin deactivated a course.
-  const atHome = location.pathname === '/';
-  const didMount = useRef(false);
+  const courseListRefresh = useMemo(() => createCourseListRefresh({
+    request: () => apiGet('/api/courses'),
+    update: setCourses,
+  }), []);
+  const refreshCourses = courseListRefresh.refresh;
+  const listPathRef = useRef(null);
   useEffect(() => {
-    if (!didMount.current) {
-      didMount.current = true;
-      refreshCourses();
-      return;
-    }
-    if (atHome) refreshCourses();
-  }, [atHome, refreshCourses]);
+    courseListRefresh.start();
+    return () => {
+      courseListRefresh.stop();
+      // StrictMode's effect replay must issue a new initial request after the
+      // cleanup invalidates the first one, including on a direct course URL.
+      listPathRef.current = null;
+    };
+  }, [courseListRefresh]);
+
+  // The admin rail's back arrow restores the previous course URL, not always
+  // '/'. Refresh on that boundary too, leaving the visible list/scroll intact.
+  useEffect(() => {
+    const previousPath = listPathRef.current;
+    listPathRef.current = location.pathname;
+    if (shouldRefreshCourseList(previousPath, location.pathname)) refreshCourses();
+  }, [location.pathname, refreshCourses]);
 
   // Course list <-> watch slide. Computed during render, because at this point
   // the ref still holds the PREVIOUS committed path — which is what lets the
