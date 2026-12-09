@@ -2,6 +2,7 @@
 // One logical item survives retries; each transfer and each finalization lease
 // owns different physical keys. SQL decides the winner, never an R2 callback.
 const crypto = require('node:crypto');
+const { assertMaterialFilename } = require('../lib/materialFilename.mjs');
 const { getPool, idBuf } = require('../config/database');
 const materialStorage = require('./materialService');
 const deletion = require('./deletionService');
@@ -11,7 +12,6 @@ const MAX_FILES = 50, MAX_SIZE = 100 * 1024 * 1024;
 const URL_SECONDS = 3600, LEASE_SECONDS = 120, ATTACHMENT_STALE_MS = 300000, CANDIDATE_GC_MS = 24 * 3600 * 1000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const SESSION_FIELDS = '*,UNIX_TIMESTAMP(put_expires_at)*1000 put_expires_ms,UNIX_TIMESTAMP(finalization_until)*1000 finalization_until_ms,UNIX_TIMESTAMP(created_at)*1000 created_ms';
-const BLOCKED = new Set(['.mp4','.mkv','.avi','.mov','.wmv','.flv','.webm','.ts','.m3u8']);
 const fail = (status, code, message) => Object.assign(new Error(message || code), { status, code });
 const owner = value => Buffer.isBuffer(value) ? value.toString('hex') : String(value);
 const sameOwner = (row, user) => row && owner(row.created_by) === user?.user_id;
@@ -22,9 +22,7 @@ function version(value) { if (!Number.isSafeInteger(value) || value < 0 || value
 function fileDescriptor(file) {
     if (!file || typeof file !== 'object' || typeof file.clientId !== 'string' || !file.clientId.length || file.clientId.length > 64 || /[\x00-\x1f]/.test(file.clientId)) throw fail(400,'INVALID_CLIENT_ID');
     const { filename } = file;
-    if (typeof filename !== 'string' || !filename.trim() || [...filename].length > 255 || /[\x00-\x1f\x7f/\\]/.test(filename)) throw fail(400,'INVALID_FILENAME');
-    const ext = filename.slice(filename.lastIndexOf('.')).toLowerCase();
-    if (filename.lastIndexOf('.') < 1 || !/^\.[a-z0-9]{1,20}$/.test(ext) || BLOCKED.has(ext)) throw fail(400,'INVALID_FILE_TYPE');
+    assertMaterialFilename(filename);
     if (!Number.isSafeInteger(file.fileSize) || file.fileSize < 1 || file.fileSize > MAX_SIZE) throw fail(400,'INVALID_FILE_SIZE');
     const contentType = file.contentType || 'application/octet-stream';
     if (typeof contentType !== 'string' || contentType.length > 100 || !/^[a-zA-Z0-9!#$&^_.+-]+\/[a-zA-Z0-9!#$&^_.+-]+$/.test(contentType)) throw fail(400,'INVALID_CONTENT_TYPE');
@@ -271,6 +269,7 @@ async function completeUpload(uploadId,user,legacyModule) {
             if(!moduleNumber||[...moduleNumber].length>20)throw fail(400,'INVALID_MODULE');
             session.module_number=moduleNumber;
         }
+        assertMaterialFilename(session.original_filename);
         const token=crypto.randomUUID(),ext=session.original_filename.slice(session.original_filename.lastIndexOf('.')).toLowerCase();
         const finalKey=`attachments/${session.course_id}/${uploadId}/${token}${/^\.[a-z0-9]{1,20}$/.test(ext)?ext:'.bin'}`;
         // Crash/timeout after Copy cannot leak a final candidate. Only the winning

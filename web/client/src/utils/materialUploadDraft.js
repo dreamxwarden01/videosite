@@ -1,3 +1,5 @@
+import { materialFilenameIssue } from '../../../lib/materialFilename.mjs';
+
 export const MAX_MATERIAL_FILES = 50;
 export const MAX_MODULE_CHARS = 20;
 
@@ -7,10 +9,8 @@ const control = /[\x00-\x1f\x7f]/;
 export function materialFileIssue(file, { maxBytes, isBlocked }) {
   if (!Number.isSafeInteger(file.size) || file.size <= 0) return 'Empty files aren’t supported.';
   if (file.size > maxBytes) return 'Over the 100 MB limit.';
-  if (!file.name?.trim() || [...file.name].length > 255 || /[\x00-\x1f\x7f/\\]/.test(file.name)) return 'This filename isn’t supported.';
-  const dot = file.name.lastIndexOf('.');
-  const extension = dot >= 0 ? file.name.slice(dot).toLowerCase() : '';
-  if (dot < 1 || !/^\.[a-z0-9]{1,20}$/.test(extension)) return 'File must have a supported extension.';
+  const filenameIssue = materialFilenameIssue(file.name);
+  if (filenameIssue) return filenameIssue.message;
   if (isBlocked(file.name)) return 'Videos belong in the Videos tab.';
   const contentType = file.type || 'application/octet-stream';
   if (contentType.length > 100 || !/^[a-zA-Z0-9!#$&^_.+-]+\/[a-zA-Z0-9!#$&^_.+-]+$/.test(contentType)) return 'This file type isn’t supported.';
@@ -38,7 +38,7 @@ export function appendMaterialFiles(rows, files, { moduleNumber = '', makeId, ..
   }
   const created = additions.map(file => {
     const blocked = materialFileIssue(file, validation);
-    return { id: makeId(), file, blocked, moduleNumber: blocked ? '' : moduleNumber,
+    return { id: makeId(), file, filename: file.name, blocked, moduleNumber: blocked ? '' : moduleNumber,
       status: null, pct: 0, error: null, materialId: null, canRetry: false };
   });
   return { rows: created.length ? rows.concat(created) : rows, added: created.length, duplicates,

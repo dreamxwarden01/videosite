@@ -1,3 +1,5 @@
+import { materialFilenameIssue } from '../../../lib/materialFilename.mjs';
+
 const STATES = new Set(['queued', 'active', 'completing', 'completed', 'aborted']);
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const UPLOAD = /^[A-Za-z0-9]{12}$/;
@@ -32,7 +34,10 @@ export function makeMaterialBatchController(courseId, input, { onUpdate, onBatch
     || !Array.isArray(input) || input.length < 1 || input.length > 50) validation ||= 'Select between 1 and 50 valid files.';
   const entries = (Array.isArray(input) ? input : []).map((item, index) => ({
     id: item.id, index, file: item.file, moduleNumber: String(item.moduleNumber ?? '').trim(),
-    filename: item.file?.name, fileSize: item.file?.size, contentType: item.file?.type || 'application/octet-stream',
+    // The queue's display name may change without replacing the File or its
+    // bytes. Capture that name once; retries and echoed reservations use it.
+    filename: item.filename === undefined ? item.file?.name : item.filename,
+    fileSize: item.file?.size, contentType: item.file?.type || 'application/octet-stream',
     status: 'queued', pct: 0, error: null, materialId: null, serverState: 'queued',
     attemptId: null, uploadId: null, startVersion: null, pendingStart: false,
     putSucceeded: false, putUncertain: false, completionRequested: false,
@@ -42,8 +47,7 @@ export function makeMaterialBatchController(courseId, input, { onUpdate, onBatch
   const ids = new Set();
   for (const e of entries) {
     if (typeof e.id !== 'string' || !e.id || e.id.length > 64 || ids.has(e.id)
-      || typeof e.filename !== 'string' || !e.filename || Array.from(e.filename).length > 255
-      || /[\\/\x00-\x1f\x7f]/.test(e.filename)
+      || materialFilenameIssue(e.filename)
       || !Number.isSafeInteger(e.fileSize) || e.fileSize < 1 || e.fileSize > MAX_BYTES
       || !e.moduleNumber || Array.from(e.moduleNumber).length > 20) validation ||= 'Check the selected files and their module values.';
     ids.add(e.id);

@@ -1,3 +1,4 @@
+import { BLOCKED_MATERIAL_EXTENSIONS } from '../../../lib/materialFilename.mjs';
 import { makeMaterialBatchController } from './materialBatchController.js';
 import { requestUploadApi, putMaterialFile } from './uploadTransport.js';
 import { startUploadHeartbeat } from './uploadHeartbeat.js';
@@ -5,7 +6,7 @@ import { startUploadHeartbeat } from './uploadHeartbeat.js';
 export const MATERIAL_MAX_BYTES = 100 * 1024 * 1024;
 export const MATERIAL_BATCH_LIMIT = 50;
 export const MATERIAL_PARALLEL_LIMIT = 5;
-export const BLOCKED_EXTENSIONS = ['.mp4', '.mkv', '.avi', '.mov', '.wmv', '.flv', '.webm', '.ts', '.m3u8'];
+export const BLOCKED_EXTENSIONS = BLOCKED_MATERIAL_EXTENSIONS;
 export function isBlockedFile(name) {
   const dot = (name || '').lastIndexOf('.');
   return BLOCKED_EXTENSIONS.includes(dot >= 0 ? name.substring(dot).toLowerCase() : '');

@@ -1,4 +1,5 @@
 const crypto = require('crypto');
+const { assertMaterialFilename, materialContentDisposition } = require('../lib/materialFilename.mjs');
 const { PutObjectCommand, GetObjectCommand, CopyObjectCommand, HeadObjectCommand } = require('@aws-sdk/client-s3');
 const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
 const { getR2Client, getR2BucketName } = require('../config/r2');
@@ -70,10 +71,7 @@ async function getPresignedDownloadUrl(objectKey, filename, { inline = false } =
     const r2 = getR2Client();
     const bucket = getR2BucketName();
 
-    // RFC 5987 encoding for UTF-8 filenames
-    const encoded = encodeURIComponent(filename).replace(/['()]/g, escape).replace(/\*/g, '%2A');
-    const type = inline ? 'inline' : 'attachment';
-    const disposition = `${type}; filename="${filename}"; filename*=UTF-8''${encoded}`;
+    const disposition = materialContentDisposition(filename, inline);
 
     const command = new GetObjectCommand({
         Bucket: bucket,
@@ -109,6 +107,7 @@ async function applyHeaders(objectKey, contentType) {
  * handler after the PUT has landed and headers have been re-stamped.
  */
 async function createMaterialRecord(courseId, objectKey, filename, fileSize, contentType, module_number, uploadedBy) {
+    assertMaterialFilename(filename);
     const pool = getPool();
     const [result] = await pool.execute(
         `INSERT INTO course_materials (course_id, object_key, filename, file_size, content_type, module_number, uploaded_by)
@@ -126,11 +125,28 @@ async function getMaterialsByCourse(courseId) {
         `SELECT material_id, course_id, filename, file_size, content_type, module_number, uploaded_by, created_at, updated_at,
             CAST(batch_id AS CHAR) AS batch_id, item_index, batch_created_at
          FROM course_materials WHERE course_id = ?
-         ORDER BY CAST(module_number AS UNSIGNED) DESC, (batch_id IS NOT NULL) DESC,
-            batch_id DESC, item_index ASC, created_at DESC, material_id DESC`,
+         ORDER BY CAST(module_number AS UNSIGNED) DESC, COALESCE(batch_created_at, created_at) DESC,
+            batch_id DESC, item_index ASC, material_id DESC`,
         [courseId]
     );
     return rows;
+}
+
+// Both course views expose the same ordering fields. No storage key or signed
+// download capability belongs in these list responses.
+function materialListItem(material) {
+    return {
+        material_id: material.material_id,
+        filename: material.filename,
+        file_size: material.file_size,
+        content_type: material.content_type,
+        module_number: material.module_number,
+        uploaded_by: material.uploaded_by,
+        created_at: material.created_at,
+        batch_id: material.batch_id == null ? null : String(material.batch_id),
+        item_index: material.item_index ?? null,
+        batch_created_at: material.batch_created_at ?? null,
+    };
 }
 
 async function getMaterialById(materialId) {
@@ -143,6 +159,7 @@ async function getMaterialById(materialId) {
 }
 
 async function updateMaterial(materialId, { filename, module_number }) {
+    if (filename !== undefined) assertMaterialFilename(filename);
     const pool = getPool();
     const fields = [];
     const values = [];
@@ -216,6 +233,7 @@ module.exports = {
     applyHeaders,
     createMaterialRecord,
     getMaterialsByCourse,
+    materialListItem,
     getMaterialById,
     updateMaterial,
     deleteMaterial,

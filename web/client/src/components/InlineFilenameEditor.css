@@ -1,0 +1,11 @@
+/* The field occupies the existing filename text region in every state. */
+.vs-inline-filename { display: block; box-sizing: border-box; width: calc(100% + 8px); max-width: min(calc(100% + 8px), 280px); min-width: 0; margin: -3px -4px; padding: 2px 3px; border: 1px solid transparent; border-radius: 4px; background: transparent; color: #1f2937; font-family: inherit; font-size: 13px; font-weight: 500; line-height: inherit; text-overflow: ellipsis; outline: none; cursor: text; transition: border-color 100ms ease, background-color 100ms ease, box-shadow 100ms ease; }
+.vs-inline-filename:hover { border-color: #d5d9df; background: #fff; }
+.vs-inline-filename:focus { border-color: #8aafe5; background: #fff; box-shadow: 0 0 0 1px #dbe7fb; text-overflow: clip; }
+.vs-filename-warning { z-index: 1400; background: rgba(32,33,36,.18); animation: vs-scrim-in 120ms ease; }
+.vs-filename-warning .vs-modal { max-width: 380px; animation: vs-filename-warning-in 120ms ease; }
+.vs-filename-warning.is-closing { opacity: 0; transition: opacity 120ms ease; pointer-events: auto; }
+.vs-filename-warning.is-closing .vs-modal { transform: translateY(4px); transition: transform 120ms ease; }
+.vs-filename-warning p { margin: 0; font-size: 13px; color: #4b5563; }
+@keyframes vs-filename-warning-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+@media (prefers-reduced-motion: reduce) { .vs-inline-filename, .vs-filename-warning, .vs-filename-warning .vs-modal, .vs-filename-warning.is-closing, .vs-filename-warning.is-closing .vs-modal { animation: none; transition: none; } }

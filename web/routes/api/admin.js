@@ -290,23 +290,13 @@ router.get('/admin/courses/:courseId/materials', requireAuth, checkPermission('m
             return res.status(404).json({ error: 'Course not found.', code: 'COURSE_NOT_FOUND' });
         }
 
-        const { getMaterialsByCourse } = require('../../services/materialService');
+        const { getMaterialsByCourse, materialListItem } = require('../../services/materialService');
         const materials = await getMaterialsByCourse(courseId);
         res.json({
             courseCode: course.course_code,
             courseName: course.course_name,
             moduleLabel: course.module_label,
-            materials: materials.map(m => ({
-                material_id: m.material_id,
-                batch_id: m.batch_id == null ? null : String(m.batch_id),
-                item_index: m.item_index ?? null,
-                filename: m.filename,
-                file_size: m.file_size,
-                content_type: m.content_type,
-                module_number: m.module_number,
-                uploaded_by: m.uploaded_by,
-                created_at: m.created_at,
-            })),
+            materials: materials.map(materialListItem),
         });
     } catch (err) {
         console.error('API admin materials error:', err);

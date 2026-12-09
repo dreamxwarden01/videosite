@@ -2,12 +2,16 @@ import { useState, useRef, useEffect, useLayoutEffect, useId } from 'react';
 import { useToast } from '../context/ToastContext';
 import { moduleTerm } from '../utils/moduleLabel';
 import { compareMaterialModules } from '../utils/materialOrder';
+import { materialModuleError, materialUploadFinished, revealInvalidMaterial } from '../utils/materialUploadFeedback';
+import { reducedQueueMotion } from '../utils/materialQueueMotion';
 import { appendMaterialFiles, materialReadyRows, setMaterialReadyOrder, moveMaterialRow,
   validMaterialModule, materialUploadCounts, materialUploadProgress, MAX_MODULE_CHARS } from '../utils/materialUploadDraft';
 import useFullWindowDrop from '../hooks/useFullWindowDrop';
 import useMaterialQueueMotion from '../hooks/useMaterialQueueMotion';
 import useMaterialReorder from '../hooks/useMaterialReorder';
 import DropVeil from './DropVeil';
+import InlineFilenameEditor from './InlineFilenameEditor';
+import FilenameWarningDialog from './FilenameWarningDialog';
 import { MATERIAL_MAX_BYTES, isBlockedFile, createMaterialBatchController } from '../services/materialUploadService';
 import './UploadMaterialsModal.css';
 
@@ -51,7 +55,9 @@ export default function UploadMaterialsModal({ courseId, moduleLabel, onClose, o
   const [phase, setPhase] = useState('stage'), phaseRef = useRef(phase); phaseRef.current = phase;
   const [batch, setBatch] = useState(INITIAL_BATCH), batchRef = useRef(batch); batchRef.current = batch;
   const [bulkModule, setBulkModule] = useState('');
+  const [attemptedModuleIds, setAttemptedModuleIds] = useState(() => new Set());
   const [notice, setNotice] = useState(null);
+  const [filenameWarning, setFilenameWarning] = useState(null), filenameWarningRef = useRef(null);
   const [announcement, setAnnouncement] = useState('');
   const ready = materialReadyRows(rows), skipped = rows.filter(row => row.blocked), counts = materialUploadCounts(rows);
   const stage = phase === 'stage', busy = !!batch.busy, uncertain = !!batch.uncertain;
@@ -79,14 +85,14 @@ export default function UploadMaterialsModal({ courseId, moduleLabel, onClose, o
     motion.stop(); motion.releaseAfter(id, top); motion.focusAfter(`h:${id}`);
     replaceRows(next);
     const row = next.find(value => value.id === id);
-    if (row) announce(`${row.file.name} moved to position ${ids.indexOf(id) + 1} of ${ids.length}.`);
+    if (row) announce(`${row.filename} moved to position ${ids.indexOf(id) + 1} of ${ids.length}.`);
   }
   function refuseFiles() {
     const text = 'Finish this batch before adding more files.';
     setNotice({ kind: 'warn', text }); announce(text);
   }
   function addFiles(files, details = {}) {
-    if (closingRef.current) return;
+    if (closingRef.current || filenameWarningRef.current) return;
     if (phaseRef.current !== 'stage') { refuseFiles(); return; }
     const result = appendMaterialFiles(rowsRef.current, files, { moduleNumber: bulkModule,
       maxBytes: MATERIAL_MAX_BYTES, isBlocked: isBlockedFile, makeId: () => `f${idRef.current++}` });
@@ -103,9 +109,9 @@ export default function UploadMaterialsModal({ courseId, moduleLabel, onClose, o
     announce([result.added ? `Added ${plural(result.added, 'file')}.` : '', ...parts].filter(Boolean).join(' '));
   }
   const { dragActive, refusing, checkingFiles } = useFullWindowDrop({
-    enabled: true, multiple: true, refuse: !stage, onFiles: addFiles, inspectDirectories: true, onRefused: refuseFiles,
+    enabled: !filenameWarning, multiple: true, refuse: !stage, onFiles: addFiles, inspectDirectories: true, onRefused: refuseFiles,
   });
-  const canUpload = stage && !checkingFiles && ready.length > 0 && ready.every(row => validMaterialModule(row.moduleNumber));
+  const canUpload = stage && !checkingFiles && ready.length > 0;
   function removeRow(id) {
     if (phaseRef.current !== 'stage') return;
     const visible = [...materialReadyRows(rowsRef.current), ...rowsRef.current.filter(row => row.blocked)];
@@ -113,11 +119,25 @@ export default function UploadMaterialsModal({ courseId, moduleLabel, onClose, o
     if (!row) return;
     const rest = visible.filter(value => value.id !== id), nextFocus = rest[index] || rest[index - 1];
     changeDraft(rowsRef.current.filter(value => value.id !== id), 'items', nextFocus ? `x:${nextFocus.id}` : 'picker');
-    announce(`Removed ${row.file.name}.`);
+    announce(`Removed ${row.filename}.`);
   }
   function clearSkipped() {
     changeDraft(materialReadyRows(rowsRef.current), 'items', ready.length ? 'add' : 'picker');
     announce('Cleared skipped files.');
+  }
+  function setFilename(id, filename) {
+    if (phaseRef.current !== 'stage' || filenameWarningRef.current) return;
+    reorder.cancel();
+    replaceRows(rowsRef.current.map(row => row.id === id ? { ...row, filename } : row));
+  }
+  function warnFilename(message, input) {
+    const warning = { message, input };
+    filenameWarningRef.current = warning; setFilenameWarning(warning);
+  }
+  function closeFilenameWarning() {
+    const input = filenameWarningRef.current?.input;
+    filenameWarningRef.current = null; setFilenameWarning(null);
+    requestAnimationFrame(() => { if (input?.isConnected) input.focus({ preventScroll: true }); });
   }
   function setModule(id, value) {
     if (phaseRef.current !== 'stage') return;
@@ -137,12 +157,12 @@ export default function UploadMaterialsModal({ courseId, moduleLabel, onClose, o
     const next = moveMaterialRow(rowsRef.current, id, target);
     if (next === rowsRef.current) return;
     changeDraft(next, 'sort', `h:${id}`, true);
-    announce(`${list[from].file.name} moved to position ${materialReadyRows(next).findIndex(row => row.id === id) + 1} of ${list.length}.`);
+    announce(`${list[from].filename} moved to position ${materialReadyRows(next).findIndex(row => row.id === id) + 1} of ${list.length}.`);
   }
   function sortRows(kind) {
     if (phaseRef.current !== 'stage') return;
     const sorted = materialReadyRows(rowsRef.current).map((row, index) => ({ row, index })).sort((a, b) =>
-      (kind === 'name' ? a.row.file.name.localeCompare(b.row.file.name, undefined, { numeric: true, sensitivity: 'base' })
+      (kind === 'name' ? a.row.filename.localeCompare(b.row.filename, undefined, { numeric: true, sensitivity: 'base' })
         : compareMaterialModules(a.row.moduleNumber, b.row.moduleNumber)) || a.index - b.index);
     changeDraft(setMaterialReadyOrder(rowsRef.current, sorted.map(value => value.row.id)), 'sort');
     announce(kind === 'name' ? 'Sorted by file name, A to Z.' : `Grouped by ${term.toLowerCase()} number. Order within each is kept.`);
@@ -159,11 +179,17 @@ export default function UploadMaterialsModal({ courseId, moduleLabel, onClose, o
     catch { actionFailure(); }
   }
   function startUpload() {
-    if (!canUpload || phaseRef.current !== 'stage') return;
+    if (!canUpload || phaseRef.current !== 'stage' || filenameWarningRef.current) return;
+    const draft = materialReadyRows(rowsRef.current);
+    if (draft.some(row => !validMaterialModule(row.moduleNumber))) {
+      reorder.cancel(); motion.stop();
+      setAttemptedModuleIds(new Set(draft.map(row => row.id)));
+      return;
+    }
     reorder.cancel(); motion.stop(); setNotice(null);
     controllerRef.current?.dispose();
     const run = ++runRef.current;
-    const items = materialReadyRows(rowsRef.current).map((row, index) => ({ id: row.id, file: row.file,
+    const items = materialReadyRows(rowsRef.current).map((row, index) => ({ id: row.id, file: row.file, filename: row.filename,
       moduleNumber: row.moduleNumber.trim(), index }));
     phaseRef.current = 'preparing'; setPhase('preparing');
     const starting = { ...INITIAL_BATCH, busy: true, canClose: false };
@@ -207,7 +233,7 @@ export default function UploadMaterialsModal({ courseId, moduleLabel, onClose, o
     for (const row of eligible) invoke('retry', row.id);
   }
   function handleClose() {
-    if (closingRef.current || batchRef.current.busy || batchRef.current.canClose === false || reorder.isDragging()) return;
+    if (filenameWarningRef.current || closingRef.current || batchRef.current.busy || batchRef.current.canClose === false || reorder.isDragging()) return;
     closingRef.current = true;
     const refresh = batchRef.current.prepared || batchRef.current.uncertain || rowsRef.current.some(row => row.status === 'done');
     controllerRef.current?.dispose();
@@ -216,13 +242,22 @@ export default function UploadMaterialsModal({ courseId, moduleLabel, onClose, o
   }
 
   const latestClose = useRef(handleClose); latestClose.current = handleClose;
+  const finished = materialUploadFinished(phase, batch, counts);
+  useLayoutEffect(() => {
+    if (phaseRef.current === 'stage') revealInvalidMaterial(bodyRef.current, { reducedMotion: reducedQueueMotion() });
+  }, [attemptedModuleIds]);
+  useLayoutEffect(() => {
+    // Full-success confirmation is paused while the feedback design is revised.
+    // Close before paint; partial, failed and uncertain batches remain open.
+    if (finished) latestClose.current();
+  }, [finished]);
   useEffect(() => {
     mountedRef.current = true;
     closingRef.current = false;
     const previous = document.activeElement;
     const frame = requestAnimationFrame(() => modalRef.current?.querySelector('[data-material-focus="picker"]')?.focus());
     const keys = event => {
-      if (event.defaultPrevented) return;
+      if (event.defaultPrevented || filenameWarningRef.current) return;
       if (event.key === 'Escape') { event.preventDefault(); latestClose.current(); return; }
       if (event.key !== 'Tab' || !modalRef.current) return;
       const nodes = [...modalRef.current.querySelectorAll('button:not(:disabled),input:not(:disabled):not([type="hidden"]),[tabindex="0"]')]
@@ -253,7 +288,7 @@ export default function UploadMaterialsModal({ courseId, moduleLabel, onClose, o
     return () => window.removeEventListener('beforeunload', leaving);
   }, [busy, uncertain]);
 
-  const missingModules = ready.filter(row => !validMaterialModule(row.moduleNumber)).length;
+  const missingModules = ready.filter(row => materialModuleError(row, attemptedModuleIds, validMaterialModule)).length;
   const progress = materialUploadProgress(rows);
   const statusText = phase === 'preparing' ? 'Preparing upload…' : phase === 'cancelling' ? 'Stopping…'
     : phase === 'success' ? `All ${counts.total} uploaded` : `${counts.done} of ${counts.total} uploaded`;
@@ -270,47 +305,52 @@ export default function UploadMaterialsModal({ courseId, moduleLabel, onClose, o
     || (row.status === 'cancelled' && !busy));
 
   function stageRow(row, index) {
-    const valid = validMaterialModule(row.moduleNumber);
+    const invalid = materialModuleError(row, attemptedModuleIds, validMaterialModule);
     return <li key={row.id} data-material-id={row.id} className="vs-fl-row materials-row is-stage">
-      <button type="button" className="materials-grip" data-material-focus={`h:${row.id}`} aria-label={`Reorder ${row.file.name}, position ${index + 1} of ${ready.length}`}
+      <button type="button" className="materials-grip" data-material-focus={`h:${row.id}`} aria-label={`Reorder ${row.filename}, position ${index + 1} of ${ready.length}`}
         aria-describedby={dragHelpId} onPointerDown={event => reorder.begin(event, row.id)} onKeyDown={event => moveKey(event, row.id)} title="Drag to reorder, or use arrow keys"><Grip /></button>
-      <FileIcon filename={row.file.name} />
-      <div className="vs-fl-mn"><p className="vs-fl-t" title={row.file.name}>{row.file.name}</p><p className="vs-fl-s">{fileSize(row.file.size)}</p></div>
-      <div className="materials-controls"><div className="vs-fl-mod"><input type="text" className={`vs-input${valid ? '' : ' materials-input-error'}`} value={row.moduleNumber}
-        onChange={event => setModule(row.id, event.target.value)} maxLength={MAX_MODULE_CHARS} placeholder="#" autoComplete="off" aria-label={`${term} number for ${row.file.name}`} data-material-focus={`m:${row.id}`} /></div></div>
-      <button type="button" className="vs-fl-x" onClick={() => removeRow(row.id)} aria-label={`Remove ${row.file.name}`} data-material-focus={`x:${row.id}`}><Icon name="close" /></button>
+      <FileIcon filename={row.filename} />
+      <div className="vs-fl-mn"><InlineFilenameEditor filename={row.filename} focusKey={`n:${row.id}`} onSave={filename => setFilename(row.id, filename)} onInvalid={warnFilename} /><p className="vs-fl-s">{fileSize(row.file.size)}</p></div>
+      <div className="materials-controls"><div className="vs-fl-mod"><input type="text" className={`vs-input${invalid ? ' materials-input-error' : ''}`} value={row.moduleNumber} aria-invalid={invalid || undefined}
+        onChange={event => setModule(row.id, event.target.value)} maxLength={MAX_MODULE_CHARS} placeholder="#" autoComplete="off" aria-label={`${term} number for ${row.filename}`} data-material-focus={`m:${row.id}`} /></div></div>
+      <button type="button" className="vs-fl-x" onClick={() => removeRow(row.id)} aria-label={`Remove ${row.filename}`} data-material-focus={`x:${row.id}`}><Icon name="close" /></button>
     </li>;
   }
   function uploadRow(row, index) {
     const failed = row.status === 'error', cancelled = row.status === 'cancelled';
     const labels = { queued: 'Queued', preparing: 'Starting…', uploading: `${Math.floor(row.pct || 0)}%`, finishing: 'Finishing…', checking: 'Checking…', done: 'Uploaded', error: 'Failed', cancelled: 'Cancelled' };
     return <li key={row.id} data-material-id={row.id} className={`vs-fl-row materials-row is-locked${failed ? ' is-error' : ''}`} tabIndex={-1} data-material-focus={`li:${row.id}`}>
-      <span className="materials-position" aria-hidden="true">{index + 1}</span><FileIcon filename={row.file.name} />
-      <div className="vs-fl-mn"><p className="vs-fl-t" title={row.file.name}><span className="materials-sr">{index + 1}. </span>{row.file.name}</p>
+      <span className="materials-position" aria-hidden="true">{index + 1}</span><FileIcon filename={row.filename} />
+      <div className="vs-fl-mn"><p className="vs-fl-t" title={row.filename}><span className="materials-sr">{index + 1}. </span>{row.filename}</p>
         <div className="materials-sub">{failed ? <p className="vs-fl-s err" title={row.error || 'Upload failed.'}>{row.error || 'Upload failed.'}</p>
           : cancelled ? <p className="vs-fl-s">Cancelled — not uploaded</p>
             : <div className="vs-progress"><div className={`vs-progress-fill${row.status === 'done' ? ' done' : row.status === 'checking' ? ' materials-pending' : ''}`} style={{ width: `${row.status === 'done' ? 100 : row.pct || 0}%` }} /></div>}</div>
       </div>
       <span className="materials-module-tag" title={`${term} ${row.moduleNumber}`}>{term} {row.moduleNumber}</span>
       <span className={`materials-status${row.status === 'done' ? ' is-ok' : ''}`}>
-        {isRetryable(row) ? <button type="button" className="materials-retry" onClick={() => retryRows(row.status, row.id)} aria-label={`Retry ${row.file.name}`}><Icon name="retry" />Retry</button>
+        {isRetryable(row) ? <button type="button" className="materials-retry" onClick={() => retryRows(row.status, row.id)} aria-label={`Retry ${row.filename}`}><Icon name="retry" />Retry</button>
           : <>{row.status === 'done' && <Icon name="check" width={2.4} />}{labels[row.status] || 'Queued'}</>}
       </span>
     </li>;
   }
 
+  // Keep the success-rendering branches below for a future feedback redesign.
+  // This guard and the layout-effect close currently bypass that confirmation.
+  if (finished) return null;
+
   return <div className="vs-scrim vs-material-upload">
     <DropVeil active={dragActive} refusing={refusing}
       title={refusing ? busy ? 'Upload in progress' : 'Finish this batch first' : rows.length ? 'Drop to add more files' : 'Drop the files anywhere'}
       hint={refusing ? 'Retry or choose Done before adding more files.' : 'Files only — folders are skipped. Up to 100 MB each.'} />
-    <section className="vs-modal vs-modal-wide" role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1} ref={modalRef}>
+    <section className="vs-modal vs-modal-wide" role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1} ref={modalRef} inert={!!filenameWarning}
+      onClickCapture={event => { if (filenameWarningRef.current) { event.preventDefault(); event.stopPropagation(); } }}>
       <header className="vs-modal-head"><h3 className="vs-modal-title" id={titleId}>Upload materials</h3><div className="materials-head-actions">
         <button type="button" className="vs-btn vs-btn-sm" hidden={!stage || !rows.length} onClick={openPicker} disabled={checkingFiles} data-material-focus="add"><Icon name="plus" />Add files</button>
         <button type="button" className="vs-modal-x" onClick={handleClose} disabled={!canClose} aria-label="Close upload window"><Icon name="close" /></button>
       </div></header>
       <div className="materials-bar" ref={barRef} hidden={stage && !rows.length}>
         {stage ? <><div className="materials-bar-line"><div className="materials-bulk"><label className="vs-label" htmlFor={bulkId}>{term} for all</label>
-          <input id={bulkId} type="text" className="vs-input" value={bulkModule} onChange={event => applyBulk(event.target.value)} maxLength={MAX_MODULE_CHARS} placeholder="e.g. 3" autoComplete="off" /></div>
+          <input id={bulkId} type="text" className="vs-input" value={bulkModule} onChange={event => applyBulk(event.target.value)} maxLength={MAX_MODULE_CHARS} autoComplete="off" /></div>
           <div className="materials-sort">Sort: <button type="button" onClick={() => sortRows('name')}>A–Z</button><button type="button" onClick={() => sortRows('module')}>By {term.toLowerCase()}</button></div></div>
           <p className="materials-scope">Order applies within each {term.toLowerCase()} — {term.toLowerCase()}s still list by number.</p>
           <p className="materials-sr" id={dragHelpId}>Drag the handle, or use Up and Down to move a file. Home and End move it to the first or last position.</p></>
@@ -325,11 +365,11 @@ export default function UploadMaterialsModal({ courseId, moduleLabel, onClose, o
           <span className="vs-dropzone-h">or click to browse — up to 100 MB each, 50 per batch. Folders aren’t supported.</span></button>
           : stage ? <>{ready.length > 0 && <ul className="vs-filelist materials-list" data-material-group="ready" aria-label="Files to upload, in order">{ready.map(stageRow)}</ul>}
             {skipped.length > 0 && <section className="materials-skipped" data-material-group="skipped" aria-label="Files that won’t be uploaded"><div className="materials-skipped-head"><span>Won’t be uploaded ({skipped.length})</span><button type="button" onClick={clearSkipped}>Clear</button></div>
-              <ul className="vs-filelist">{skipped.map(row => <li key={row.id} data-material-id={row.id} className="vs-fl-row bad"><FileIcon filename={row.file.name} /><div className="vs-fl-mn"><p className="vs-fl-t" title={row.file.name}>{row.file.name}</p><p className="vs-fl-s err">{row.blocked}</p></div><button type="button" className="vs-fl-x" onClick={() => removeRow(row.id)} aria-label={`Remove ${row.file.name}`} data-material-focus={`x:${row.id}`}><Icon name="close" /></button></li>)}</ul></section>}</>
+              <ul className="vs-filelist">{skipped.map(row => <li key={row.id} data-material-id={row.id} className="vs-fl-row bad"><FileIcon filename={row.filename} /><div className="vs-fl-mn"><p className="vs-fl-t" title={row.filename}>{row.filename}</p><p className="vs-fl-s err">{row.blocked}</p></div><button type="button" className="vs-fl-x" onClick={() => removeRow(row.id)} aria-label={`Remove ${row.filename}`} data-material-focus={`x:${row.id}`}><Icon name="close" /></button></li>)}</ul></section>}</>
             : <ul className="vs-filelist materials-list" aria-label="Upload progress, in saved order">{ready.map(uploadRow)}</ul>}
       </div>
       <footer className="vs-modal-foot">
-        {stage ? <><span className={`vs-modal-note${missingModules ? ' materials-note-error' : ''}`}>{checkingFiles ? 'Checking dropped items…' : missingModules ? `${plural(missingModules, 'file')} ${missingModules === 1 ? 'needs' : 'need'} a valid ${term.toLowerCase()} number` : [ready.length ? `${ready.length} ready` : '', skipped.length ? `${skipped.length} skipped` : ''].filter(Boolean).join(' · ')}</span><button type="button" className="vs-btn" onClick={handleClose}>Cancel</button>{rows.length > 0 && <button type="button" className="vs-btn vs-btn-primary" onClick={startUpload} disabled={!canUpload}>Upload {plural(ready.length, 'file')}</button>}</>
+        {stage ? <><span className={`vs-modal-note${missingModules ? ' materials-note-error' : ''}`} role={missingModules ? 'alert' : undefined}>{checkingFiles ? 'Checking dropped items…' : missingModules ? `${plural(missingModules, 'file')} ${missingModules === 1 ? 'needs' : 'need'} a valid ${term.toLowerCase()} number` : [ready.length ? plural(ready.length, 'file') : '', skipped.length ? `${skipped.length} skipped` : ''].filter(Boolean).join(' · ')}</span><button type="button" className="vs-btn" onClick={handleClose}>Cancel</button>{rows.length > 0 && <button type="button" className="vs-btn vs-btn-primary" onClick={startUpload} disabled={!canUpload}>Upload {plural(ready.length, 'file')}</button>}</>
           : busy ? <><span className="vs-modal-note">{phase === 'cancelling' ? 'Stopping — files already saved are kept' : phase === 'preparing' ? 'Preparing…' : `${counts.done} of ${counts.total} uploaded`}</span><button type="button" className="vs-btn" onClick={() => invoke('cancel')} disabled={phase === 'cancelling'}>{phase === 'cancelling' ? 'Cancelling…' : 'Cancel remaining'}</button><button type="button" className="vs-btn vs-btn-primary" disabled>Uploading…</button></>
             : <><span className="vs-modal-note">{phase === 'success' ? `All ${counts.total} uploaded` : [`${counts.done} uploaded`, counts.error ? `${counts.error} failed` : '', counts.cancelled ? `${counts.cancelled} cancelled` : '', counts.checking ? `${counts.checking} awaiting confirmation` : ''].filter(Boolean).join(' · ')}</span>
               {uncertain && <button type="button" className="vs-btn" onClick={() => invoke('check')}>Check status</button>}
@@ -339,6 +379,7 @@ export default function UploadMaterialsModal({ courseId, moduleLabel, onClose, o
       </footer>
       <span className="materials-sr" aria-live="polite" aria-atomic="true">{announcement}</span>
     </section>
+    {filenameWarning && <FilenameWarningDialog message={filenameWarning.message} onClose={closeFilenameWarning} />}
     <input type="file" ref={inputRef} multiple hidden onChange={event => { addFiles(Array.from(event.target.files || [])); event.target.value = ''; }} />
   </div>;
 }

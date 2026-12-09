@@ -9,10 +9,11 @@
 
 # ---------- Stage 1: build the React/Vite client ----------
 FROM node:22.23.4-bookworm-slim@sha256:de170b39439eb0e5a3444ad7d60b015614a381e10fecae2e30ec9e735122f38d AS client-builder
-WORKDIR /build
+WORKDIR /build/client
 COPY client/package.json client/package-lock.json ./
 RUN npm ci
 COPY client/ ./
+COPY lib/ ../lib/
 RUN npm run build
 
 
@@ -51,7 +52,7 @@ COPY scripts/ ./scripts/
 
 # Production node_modules + built client bundle from the earlier stages.
 COPY --from=server-deps    /build/node_modules ./node_modules
-COPY --from=client-builder /build/dist         ./client/dist
+COPY --from=client-builder /build/client/dist         ./client/dist
 
 # Drop root for the runtime process. The `node` user (UID 1000) ships in the
 # official node image; COPY default 644 / 755 perms are world-readable so it

@@ -17,7 +17,7 @@ const fail = (status, code) => ({ ok: false, status, data: { code } });
 function harness(count = 3, hooks = {}) {
   let sequence = 0, uploadSequence = 0, materialSequence = 0;
   const uuid = () => `00000000-0000-4000-8000-${String(++sequence).padStart(12, '0')}`;
-  const source = files(count), calls = [], puts = [], updates = [], batches = [], heartbeats = [];
+  const source = hooks.source || files(count), calls = [], puts = [], updates = [], batches = [], heartbeats = [];
   const attempts = new Map(), cancelReceipts = new Set();
   let batch = null, activePuts = 0, maxPuts = 0;
   const snapshot = () => structuredClone(batch);
@@ -121,6 +121,69 @@ test('one reservation freezes order; no more than five file attempts run, and fa
   const result = await done;
   assert.equal(result.phase, 'success'); assert.equal(f.maxPuts, 5);
   assert.deepEqual(f.batch.items.map(x => x.clientId), f.source.map(x => x.id));
+});
+
+test('a renamed queue item reserves its chosen name while PUT keeps the original File and bytes', async () => {
+  const bytes = new Uint8Array([0, 1, 2, 128, 255]);
+  const original = new File([bytes], 'original.pdf', { type: 'application/pdf', lastModified: 123456 });
+  const source = [{ id: 'row-0', file: original, filename: 'Lecture 3.pdf', moduleNumber: '3' }];
+  let transfers = 0;
+  const f = harness(1, { source, async put({ file, type }) {
+    transfers++;
+    assert.equal(file, original); assert.equal(file.name, 'original.pdf');
+    assert.equal(file.lastModified, 123456); assert.equal(type, 'application/pdf');
+    assert.deepEqual(new Uint8Array(await file.arrayBuffer()), bytes);
+    return { ok: true, status: 200 };
+  } });
+  assert.equal((await f.controller.start()).phase, 'success');
+  assert.equal(f.calls[0].body.files[0].filename, 'Lecture 3.pdf');
+  assert.equal(f.batch.items[0].filename, 'Lecture 3.pdf'); assert.equal(transfers, 1);
+});
+
+test('an explicit invalid filename never falls back to File.name or reaches the network', async t => {
+  for (const name of ['', null, 123, 'bad/name.pdf', 'no-extension', 'movie.mp4', '\uD800.pdf']) {
+    await t.test(JSON.stringify(name), async () => {
+      const source = files(1); source[0].filename = name;
+      const f = harness(1, { source });
+      const result = await f.controller.start();
+      assert.equal(result.phase, 'stage'); assert.equal(result.canEditDraft, true);
+      assert.equal(f.calls.length, 0); assert.equal(f.puts.length, 0);
+    });
+  }
+});
+
+test('captured name and File survive later draft mutation and a new upload attempt', async () => {
+  const source = files(1), original = source[0].file, originalName = original.name;
+  source[0].filename = 'Chosen.pdf';
+  let first = true;
+  const f = harness(1, { source, put({ file }) {
+    assert.equal(file, original);
+    if (first) { first = false; return Promise.resolve({ ok: false, status: 400 }); }
+    return Promise.resolve({ ok: true, status: 200 });
+  } });
+  source[0].filename = 'Changed before start.pdf';
+  source[0].file = { name: 'Replacement.pdf', size: 20, type: 'application/pdf' };
+  const firstResult = await f.controller.start();
+  assert.equal(firstResult.items[0].canRetry, true);
+  source[0].filename = 'Changed before retry.pdf';
+  assert.equal((await f.controller.retry('row-0')).phase, 'success');
+  assert.equal(f.batch.items[0].filename, 'Chosen.pdf');
+  assert.equal(f.calls.filter(call => call.url.endsWith('/batches')).length, 1);
+  assert.equal(f.calls[0].body.files[0].filename, 'Chosen.pdf');
+  assert.ok([...f.attempts.values()].every(attempt => attempt.filename === 'Chosen.pdf'));
+  assert.equal(original.name, originalName); assert.equal(f.puts.length, 2);
+});
+
+test('a reservation echo containing the original name cannot replace the chosen name', async () => {
+  const source = files(1); source[0].filename = 'Chosen.pdf';
+  const f = harness(1, { source, async request(call, work) {
+    const response = await work();
+    if (call.url.endsWith('/batches')) response.data.items[0].filename = source[0].file.name;
+    return response;
+  } });
+  const result = await f.controller.start();
+  assert.equal(result.uncertain, true); assert.equal(f.puts.length, 0);
+  assert.ok(f.calls.every(call => call.body?.files[0].filename === 'Chosen.pdf'));
 });
 
 test('a lost reservation or start response replays exact keys without creating another batch/attempt', async () => {

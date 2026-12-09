@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react';
 import { apiPut } from '../api';
 import { useToast } from '../context/ToastContext';
 import { moduleTerm } from '../utils/moduleLabel';
+import { materialFilenameIssue } from '../../../lib/materialFilename.mjs';
 
 const CloseIcon = () => (
   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M18 6 6 18" /><path d="m6 6 12 12" /></svg>
@@ -19,10 +20,10 @@ export default function EditMaterialModal({ material, moduleLabel, onClose, onSa
     return () => window.removeEventListener('keydown', onKey);
   }, [saving, onClose]);
 
-  const trimmedName = filename.trim();
-  const filenameValid = trimmedName.length > 0 && trimmedName.length <= 255 && !/[/\\]/.test(filename);
+  const filenameIssue = materialFilenameIssue(filename);
+  const filenameValid = !filenameIssue;
   const weekValid = week.trim().length > 0;
-  const hasChanges = trimmedName !== (material.filename || '') || week.trim() !== (material.module_number || '');
+  const hasChanges = filename !== (material.filename || '') || week.trim() !== (material.module_number || '');
   const canSave = filenameValid && weekValid && hasChanges && !saving;
 
   const moduleWord = moduleTerm(moduleLabel);
@@ -32,7 +33,7 @@ export default function EditMaterialModal({ material, moduleLabel, onClose, onSa
     if (!canSave) return;
     setSaving(true);
     const { ok, data } = await apiPut(`/api/materials/${material.material_id}`, {
-      filename: trimmedName,
+      filename: filename,
       module_number: week.trim(),
     });
     if (ok) {
@@ -59,13 +60,12 @@ export default function EditMaterialModal({ material, moduleLabel, onClose, onSa
               className={`vs-input${filename && !filenameValid ? ' err' : ''}`}
               value={filename}
               onChange={e => setFilename(e.target.value)}
-              maxLength={255}
               autoComplete="off"
               autoFocus
               disabled={saving}
             />
             {filename && !filenameValid && (
-              <p className="vs-hint err">Filename must be 1-255 characters without path separators.</p>
+              <p className="vs-hint err">{filenameIssue?.message}</p>
             )}
           </div>
 

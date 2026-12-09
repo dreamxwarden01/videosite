@@ -1,4 +1,5 @@
 const express = require('express');
+const { materialFilenameIssue } = require('../../lib/materialFilename.mjs');
 const router = express.Router();
 const { requireAuth } = require('../../middleware/auth');
 const { checkPermission } = require('../../middleware/permissions');
@@ -6,6 +7,7 @@ const { getPool, idBuf } = require('../../config/database');
 const {
     getPresignedDownloadUrl,
     getMaterialsByCourse,
+    materialListItem,
     getMaterialById,
     updateMaterial,
     deleteMaterial,
@@ -55,17 +57,7 @@ router.get('/materials/courses/:courseId', requireAuth, async (req, res) => {
             courseCode: course.course_code,
             courseName: course.course_name,
             moduleLabel: course.module_label,
-            materials: materials.map(m => ({
-                material_id: m.material_id,
-                filename: m.filename,
-                file_size: m.file_size,
-                content_type: m.content_type,
-                module_number: m.module_number,
-                uploaded_by: m.uploaded_by,
-                created_at: m.created_at,
-                batch_id: m.batch_id,
-                item_index: m.item_index,
-            })),
+            materials: materials.map(materialListItem),
         });
     } catch (err) {
         console.error('Materials list error:', err);
@@ -157,12 +149,8 @@ router.put('/materials/:materialId', requireAuth, checkPermission('uploadAttachm
         }
 
         if (filename !== undefined) {
-            if (!filename || filename.length > 255) {
-                return res.status(400).json({ error: 'Filename must be 1-255 characters.' });
-            }
-            if (/[/\\]/.test(filename)) {
-                return res.status(400).json({ error: 'Filename cannot contain path separators.' });
-            }
+            const issue = materialFilenameIssue(filename);
+            if (issue) return res.status(400).json({ error: issue.message, code: issue.code });
         }
         if (module_number !== undefined && !module_number) {
             return res.status(400).json({ error: 'Week is required.' });

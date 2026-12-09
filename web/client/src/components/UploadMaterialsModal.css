@@ -1,6 +1,7 @@
 /* Scoped to this dialog: reuse product typography, fields, rows and buttons. */
 .vs-material-upload [hidden] { display: none !important; }
 .vs-material-upload .vs-modal { container: material-upload / inline-size; }
+.vs-material-upload > .vs-modal-wide { max-width: 600px; }
 .vs-material-upload .materials-head-actions { display: flex; align-items: center; gap: 8px; }
 .vs-material-upload .materials-head-actions .vs-btn svg { width: 14px; height: 14px; }
 .vs-material-upload .materials-bar { flex: none; padding: 13px 18px; border-bottom: 1px solid #eef0f2; background: #fbfcfd; }
