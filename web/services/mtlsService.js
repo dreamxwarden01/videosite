@@ -1,7 +1,6 @@
 // Service-to-service mTLS client certificate management.
 //
-// The private key is generated on videosite (ECDSA P-256 — faster and smaller
-// than RSA, and Cloudflare issues ECC client certs) and never leaves;
+// New private keys are generated on videosite (ECDSA P-384) and never leave;
 // @peculiar/x509 builds the PKCS#10 CSR (Node has no native CSR API, and
 // node-forge can't do EC). The issued certificate is validated with Node's
 // X509Certificate: it must not be expired and its public key must match the
@@ -27,7 +26,7 @@ const K = {
 
 const randomCn = () => 'videosite-' + randomBytes(9).toString('base64url').replace(/[^a-zA-Z0-9]/g, '').slice(0, 12);
 
-const EC_ALG = { name: 'ECDSA', namedCurve: 'P-256', hash: 'SHA-256' };
+const EC_ALG = { name: 'ECDSA', namedCurve: 'P-384', hash: 'SHA-384' };
 
 async function genKeyAndCsr(cn) {
   const keys = await webcrypto.subtle.generateKey(EC_ALG, true, ['sign', 'verify']);
