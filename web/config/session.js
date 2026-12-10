@@ -92,19 +92,23 @@ async function deleteSessionsBySsoSid(ssoSid) {
 // terminal row serializes with callback insertion; normal replacement never
 // clears it. Retain it until an explicit, separately reviewed GC policy exists.
 async function revokeSessionsBySsoSid(ssoSid, subject) {
-    ssoSid = canonicalSsoSid(ssoSid);
-    if (typeof subject !== 'string' || !UUID.test(subject)) throw new Error('invalid_sso_subject');
-    const userId = subject.replace(/-/g, '').toLowerCase(), pool = getPool();
-    const rows = await transaction(pool, async db => {
-        await lockSsoSession(db, ssoSid, userId);
-        const [current] = await db.execute('SELECT session_id,user_id FROM sessions WHERE sso_sid=? FOR UPDATE', [ssoSid]);
-        if (current.some(row => row.user_id !== userId)) throw new Error('sso_session_binding_mismatch');
-        await db.execute('UPDATE sso_session_state SET revoked=1 WHERE sso_sid=?', [ssoSid]);
-        await db.execute('DELETE FROM sessions WHERE sso_sid=?', [ssoSid]);
-        return current;
-    });
+    const rows = await transaction(getPool(), db => stageSsoSessionRevocation(db, ssoSid, subject));
     for (const row of rows) await sessionCache.deleteSession(row.session_id, row.user_id);
     return rows.length;
+}
+
+// v2 receipts commit this mutation and its exact cache-cleanup plan together.
+// The caller owns the transaction; no independent connection is acquired here.
+async function stageSsoSessionRevocation(db, ssoSid, subject) {
+    ssoSid = canonicalSsoSid(ssoSid);
+    if (typeof subject !== 'string' || !UUID.test(subject)) throw new Error('invalid_sso_subject');
+    const userId = subject.replace(/-/g, '').toLowerCase();
+    await lockSsoSession(db, ssoSid, userId);
+    const [current] = await db.execute('SELECT session_id,user_id FROM sessions WHERE sso_sid=? FOR UPDATE', [ssoSid]);
+    if (current.some(row => row.user_id !== userId)) throw new Error('sso_session_binding_mismatch');
+    await db.execute('UPDATE sso_session_state SET revoked=1 WHERE sso_sid=?', [ssoSid]);
+    await db.execute('DELETE FROM sessions WHERE sso_sid=?', [ssoSid]);
+    return current;
 }
 
 // SQL owns session membership and immutable authentication fields on every read.
@@ -221,17 +225,17 @@ async function deleteSession(sessionId) {
 // Used by admin "terminate all sessions for user", deactivation, password
 // reset/change. Also clears the user's meta and perm caches so any in-flight
 // re-auth sees a fresh DB read.
-async function deleteUserSessions(userId, exceptSessionId) {
+async function deleteUserSessions(userId, exceptSessionId, { connection = null, strictCache = false } = {}) {
     if (exceptSessionId) {
         await sessionCache.deleteAllForUserExcept(userId, exceptSessionId);
-        const pool = getPool();
+        const pool = connection || getPool();
         await pool.execute(
             'DELETE FROM sessions WHERE user_id = ? AND session_id != ?',
             [idBuf(userId), exceptSessionId]
         );
     } else {
-        await sessionCache.deleteAllForUser(userId);
-        const pool = getPool();
+        await sessionCache.deleteAllForUser(userId, { strict: strictCache });
+        const pool = connection || getPool();
         await pool.execute('DELETE FROM sessions WHERE user_id = ?', [idBuf(userId)]);
     }
 }
@@ -371,6 +375,7 @@ module.exports = {
     deleteSession,
     deleteSessionsBySsoSid,
     revokeSessionsBySsoSid,
+    stageSsoSessionRevocation,
     deleteUserSessions,
     getUserSessions,
     isSessionValid,

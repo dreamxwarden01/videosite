@@ -14,24 +14,24 @@ function createAuthorityService({ pool, updateUser, invalidateUser, deleteUserSe
         await updateUser(hex(sub), { role_id: role }, { connection: db, invalidate: false });
         return true;
     }
-    async function read(sub) {
-        const [[row]] = await pool.execute(`SELECT ${columns} FROM sso_role_authority WHERE subject_id=?`, [subject(sub)]);
+    async function read(sub, connection = null) {
+        const [[row]] = await (connection || pool).execute(`SELECT ${columns} FROM sso_role_authority WHERE subject_id=?${connection ? ' FOR UPDATE' : ''}`, [subject(sub)]);
         return row || null;
     }
-    async function completeEffects(sub) {
-        const row = await read(sub);
-        if (!row || !row.effects_pending) return;
+    async function completeEffects(sub, { connection = null } = {}) {
+        const row = await read(sub, connection);
+        if (!row || (!row.effects_pending && !connection)) return;
         // The durable gate remains closed throughout cache/session work, including
         // failures and process death. Old completions cannot clear a newer gate.
         await invalidateUser(hex(sub));
-        if (row.blocked) await deleteUserSessions(hex(sub));
-        await pool.execute(`UPDATE sso_role_authority SET effects_pending=0 WHERE subject_id=? AND generation=?`, [sub, row.generation]);
+        if (row.blocked) await deleteUserSessions(hex(sub), undefined, { connection, strictCache: !!connection });
+        await (connection || pool).execute(`UPDATE sso_role_authority SET effects_pending=0 WHERE subject_id=? AND generation=?`, [sub, row.generation]);
     }
-    async function apply(input, { eventId = null, fence = undefined, eventPayload = null, source = 'event' } = {}) {
+    async function apply(input, { eventId = null, fence = undefined, eventPayload = null, source = 'event', connection = null, strictEventIdentity = false, identityConflict = false } = {}) {
         const incoming = observation(input, source);
         if (eventId !== null && (typeof eventId !== 'string' || !UUID.test(eventId))) throw new Error('invalid_event_id');
         let observationGeneration = null;
-        const outcome = await transaction(pool, async db => {
+        const work = async db => {
             await db.execute(`INSERT INTO sso_role_authority(subject_id) VALUES(?)
                 ON DUPLICATE KEY UPDATE subject_id=VALUES(subject_id)`, [incoming.sub]);
             const [[row]] = await db.execute(`SELECT ${columns} FROM sso_role_authority WHERE subject_id=? FOR UPDATE`, [incoming.sub]);
@@ -52,11 +52,20 @@ function createAuthorityService({ pool, updateUser, invalidateUser, deleteUserSe
             if (eventId) {
                 const hash = digest({ type: 'account.roles_change', payload: eventPayload || input });
                 const [[prior]] = await db.execute('SELECT payload_digest FROM sso_role_inbox WHERE event_id=?', [eventId.toLowerCase()]);
-                if (prior && prior.payload_digest === hash) return 'duplicate';
+                if (prior && strictEventIdentity && (typeof prior.payload_digest !== 'string' || !/^[a-f0-9]{64}$/.test(prior.payload_digest))) throw new Error('event_receipt_unavailable');
+                if (prior && prior.payload_digest === hash) {
+                    if (strictEventIdentity && (decision === 'epoch' || decision === 'conflict'
+                        || (decision === 'same' && row.blocked && row.refresh_pending))) return decision === 'epoch' ? 'epoch' : 'conflict';
+                    return 'duplicate';
+                }
+                if (prior && strictEventIdentity) throw Object.assign(new Error('Signed event identity conflict.'), { code: 'sso_event_identity_conflict' });
                 if (prior && (decision === 'stale' || decision === 'legacy')) return decision;
                 if (prior) decision = 'conflict';
                 else await db.execute('INSERT INTO sso_role_inbox(event_id,subject_id,payload_digest) VALUES(?,?,?)', [eventId.toLowerCase(), incoming.sub, hash]);
             }
+            // A proven immutable-ID conflict may never turn into a grant. Keep
+            // stale/versionless fences: an older signal cannot undo newer truth.
+            if (identityConflict && decision !== 'stale' && decision !== 'legacy') decision = 'conflict';
             if (decision === 'stale' || decision === 'legacy') return decision;
             // A fresh same-lineage read may resolve a conflicting event at the
             // same revision. A foreign epoch always requires explicit recovery.
@@ -100,7 +109,7 @@ function createAuthorityService({ pool, updateUser, invalidateUser, deleteUserSe
                 }
                 return 'same';
             }
-            if (conflict && row.blocked && row.refresh_pending) return decision;
+            if (conflict && row.blocked && row.refresh_pending) return strictEventIdentity && decision === 'same' ? 'conflict' : decision;
             if (authoritative && decision === 'same' && !!row.blocked === blocked && !row.refresh_pending) {
                 // Even an unchanged accepted observation fences older in-flight
                 // reads. This is a local generation, not an SSO state revision.
@@ -122,12 +131,23 @@ function createAuthorityService({ pool, updateUser, invalidateUser, deleteUserSe
             }
             if (!conflict) observationGeneration = (BigInt(row.generation) + 1n).toString();
             return conflict ? decision : 'applied';
-        });
-        await completeEffects(incoming.sub);
-        return { outcome, observationGeneration, state: await read(incoming.sub) };
+        };
+        const outcome = connection ? await work(connection) : await transaction(pool, work);
+        // The v2 inbox commits its receipt/effect plan with these domain writes;
+        // it invokes completeEffects after that commit on its completion tx.
+        if (!connection) await completeEffects(incoming.sub);
+        return { outcome, observationGeneration, state: await read(incoming.sub, connection) };
     }
     async function processEvent(event) {
         return apply(event.payload, { eventId: event.id, eventPayload: event.payload });
+    }
+    async function stageEvent(event, connection) {
+        if (!connection) throw new Error('event_transaction_required');
+        return apply(event.payload, { eventId: event.id, eventPayload: event.payload, connection, strictEventIdentity: true });
+    }
+    async function stageIdentityConflict(event, connection) {
+        if (!connection) throw new Error('event_transaction_required');
+        return apply(event.payload, { connection, strictEventIdentity: true, identityConflict: true });
     }
     async function applyLogin(claims) {
         // An unmanaged token is not a signed denial and must not revoke existing
@@ -193,7 +213,7 @@ function createAuthorityService({ pool, updateUser, invalidateUser, deleteUserSe
         }
     }
     async function sessionState(userId) { return read(dashed(userId)); }
-    return { read, apply, processEvent, applyLogin, completeEffects, refresh, sweep, sessionState };
+    return { read, apply, processEvent, stageEvent, stageIdentityConflict, applyLogin, completeEffects, refresh, sweep, sessionState };
 }
 let singleton;
 function service() {
@@ -202,7 +222,7 @@ function service() {
         updateUser: (...args) => require('./userService').updateUser(...args),
         createUser: (...args) => require('./userService').createMissingBySub(...args),
         invalidateUser: userId => require('./userService').invalidateUserCaches(userId),
-        deleteUserSessions: userId => require('../config/session').deleteUserSessions(userId),
+        deleteUserSessions: (...args) => require('../config/session').deleteUserSessions(...args),
         fetchAccessState: sub => require('../lib/oidc').fetchAccessState(sub),
     });
     return singleton;

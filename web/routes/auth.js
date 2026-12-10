@@ -18,6 +18,16 @@ const FLOW_COOKIE = 'oidc_flow';
 // for a plain-HTTP dev run.
 const cookieSecure = process.env.OIDC_COOKIE_SECURE !== 'false';
 
+// Older builds stored the complete ID token at Express's default root path.
+// DreamSSO uses its own session cookie at /logout and does not consume an
+// id_token_hint at /authorize. Retire that browser copy without touching the
+// opaque local session or any other in-flight flow cookie.
+function clearLegacyIdToken(req, res) {
+  if (Object.prototype.hasOwnProperty.call(req.cookies || {}, 'oidc_idt')) {
+    res.clearCookie('oidc_idt', { path: '/', httpOnly: true, secure: cookieSecure, sameSite: 'lax' });
+  }
+}
+
 // One cookie PER in-flight authorization flow, named by its state.
 //
 // The flow used to live in a single cookie, which made it a one-slot store: two
@@ -138,6 +148,7 @@ function renderAuthErrorPage(code, detail) {
 
 // GET /auth/login -> bounce to the SSO.
 router.get('/auth/login', (req, res) => {
+  clearLegacyIdToken(req, res);
   const returnTo = sanitizeReturnTo(req.query.returnTo);
   // Already signed in (loadUser ran): no need to round-trip the SSO.
   if (res.locals.user) return res.redirect(returnTo);
@@ -149,10 +160,11 @@ router.get('/auth/login', (req, res) => {
 
 // GET /auth/stepup/start -> begin the SSO step-up ceremony. Unlike /auth/login this
 // forces the SSO round-trip even though the user is signed in, and passes the app's
-// accepted method set + the id_token hint. The flow cookie carries purpose+required
+// accepted method set. The flow cookie carries purpose+required
 // so the shared /auth/callback records and enforces it. The client saved its draft
 // (sessionStorage) before navigating here.
 router.get('/auth/stepup/start', async (req, res) => {
+  clearLegacyIdToken(req, res);
   const returnTo = sanitizeReturnTo(req.query.returnTo);
   if (!res.locals.user) {
     // No live session -> the page they land on will bounce through /auth/login.
@@ -184,8 +196,6 @@ router.get('/auth/stepup/start', async (req, res) => {
     sessionId: current.session_id, subjectId: subjectId(session.user_id),
     ssoSid: ssoSid(session.sso_sid), startedAt: Date.now() });
   const extra = { stepup: required.join(',') };
-  const idt = req.cookies['oidc_idt'];
-  if (idt) extra.id_token_hint = idt; // OIDC hint: "this should be the same subject"
   res.redirect(oidc.authorizeUrl({ challenge, state, nonce, extra }));
 });
 
@@ -296,6 +306,7 @@ async function handleStepupCallback(req, res, flow) {
 
 // GET /auth/callback -> exchange the code and establish the session.
 router.get('/auth/callback', async (req, res) => {
+  clearLegacyIdToken(req, res);
   const returnedState = typeof req.query.state === 'string' ? req.query.state : '';
   const pendingCount = flowCookieNames(req).length;
   // Claim only the flow this callback belongs to; any others stay valid.
@@ -396,8 +407,6 @@ router.get('/auth/callback', async (req, res) => {
       cookieOpts = { ...baseCookie, expires: new Date(capMs) };
     }
     res.cookie(SESSION_COOKIE, sessionId, cookieOpts);
-    // id_token kept (httpOnly) only as a logout hint — same lifetime as the session cookie.
-    if (tok.id_token) res.cookie('oidc_idt', tok.id_token, cookieOpts);
 
     return res.redirect(sanitizeReturnTo(flow.returnTo));
   } catch (err) {
@@ -416,12 +425,11 @@ router.get('/auth/error', (req, res) => {
 
 // POST /auth/logout -> kill local session, hand back the SSO end_session URL.
 router.post('/auth/logout', async (req, res) => {
+  clearLegacyIdToken(req, res);
   const sid = req.cookies[SESSION_COOKIE];
   if (sid) { try { await deleteSession(sid); } catch (e) { console.error('logout deleteSession:', e.message); } }
-  const idt = req.cookies['oidc_idt'];
   res.clearCookie(SESSION_COOKIE);
-  res.clearCookie('oidc_idt');
-  res.json({ success: true, logoutUrl: oidc.endSessionUrl(idt) });
+  res.json({ success: true, logoutUrl: oidc.endSessionUrl() });
 });
 
 module.exports = router;

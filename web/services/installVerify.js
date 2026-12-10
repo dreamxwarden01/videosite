@@ -71,6 +71,7 @@ async function probeSelfJwks(baseUrl) {
 // The real gate. Signs a roles.sync envelope with our registered client key and
 // posts it to the SSO. A 204 is the only way through the installer.
 async function verifyAndPublish() {
+    const protocol = oidc.backchannelProtocol();
     const { reportRoles } = require('./ssoEvents');
     let payload, event;
     try {
@@ -82,7 +83,7 @@ async function verifyAndPublish() {
 
     let token;
     try {
-        token = await oidc.signEventToken([event]);
+        token = await oidc.signEventToken([event], protocol);
     } catch (e) {
         return { ok: false, stage: 'sign', reason: 'sign_failed', detail: e.message };
     }
@@ -94,6 +95,7 @@ async function verifyAndPublish() {
             headers: { 'content-type': 'application/x-www-form-urlencoded' },
             body: new URLSearchParams({ event_token: token }),
             signal: AbortSignal.timeout(TIMEOUT_MS),
+            ...(protocol === 2 ? { redirect: 'manual' } : {}),
         });
     } catch (e) {
         // Never reached the SSO at all — DNS, TLS, firewall, or (once the edge
@@ -105,6 +107,24 @@ async function verifyAndPublish() {
             detail: e.message,
             roles: payload,
         };
+    }
+
+    if (protocol === 2) {
+        try {
+            const receipt = await oidc.verifyEventReceipt(r, token);
+            if (receipt.result === 'completed') {
+                // Decode only our own request, whose exact hash the verified
+                // receipt bound; never settle a subsequently changed draft.
+                const acknowledged = require('../lib/ssoProtocolV2').eventBinding(token).events;
+                if (acknowledged.length !== 1 || !await require('./ssoEvents').settlePublishedRoles(acknowledged[0])) {
+                    return { ok: false, stage: 'roles', reason: 'catalog_settlement_pending', roles: payload };
+                }
+                return { ok: true, roles: payload };
+            }
+            return { ok: false, stage: 'roles', reason: 'peer_rejected_' + receipt.errorCode, roles: payload };
+        } catch {
+            return { ok: false, stage: 'reach', reason: 'receipt_unavailable', roles: payload };
+        }
     }
 
     if (r.status === 204) {

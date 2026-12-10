@@ -1,19 +1,12 @@
 'use strict';
 const crypto = require('node:crypto');
 const { canonical, digest, roleId, MAX_REVISION, UUID } = require('../lib/ssoRoleProtocol');
+const { transaction } = require('../lib/sqlTransaction');
+const PERMANENT_ERRORS = new Set(['payload_too_large', 'local_payload_invalid', 'peer_rejected_unsupported_event', 'peer_rejected_invalid_event', 'peer_rejected_event_conflict']);
 function catalogName(value) {
     const points = Array.from(value.trim());
     if (value.includes('\0') || points.some(c => c.length === 1 && c.charCodeAt(0) >= 0xd800 && c.charCodeAt(0) <= 0xdfff)) throw new Error('invalid_catalog_name');
     return points.slice(0, 100).join('');
-}
-async function transaction(pool, work) {
-    const db = await pool.getConnection();
-    try {
-        await db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
-        await db.beginTransaction(); const result = await work(db); await db.commit(); return result;
-    }
-    catch (error) { await db.rollback(); throw error; }
-    finally { db.release(); }
 }
 async function stateRow(db) {
     await db.execute(`INSERT INTO sso_catalog_state(singleton,catalog_epoch) VALUES(1,?)
@@ -48,8 +41,8 @@ async function readCatalog(db) {
         default_role: Number.isSafeInteger(def) && roles.some(r => r.role_id === def) ? def : null };
 }
 function createCatalogStore(pool) {
-    async function snapshot({ force = false } = {}) {
-        return transaction(pool, async db => {
+    async function snapshot({ force = false, connection = null } = {}) {
+        const work = async db => {
             const state = await stateRow(db);
             const catalog = await readCatalog(db), hash = digest(catalog);
             const changed = state.catalog_digest !== hash;
@@ -80,7 +73,10 @@ function createCatalogStore(pool) {
                 next_attempt_at<=NOW(6) AS due FROM sso_pending_events WHERE id=?`, [id]);
             if (old && old.payload_digest !== payloadHash) throw new Error('event_identity_conflict');
             if (!old) await insertEvent(db, event);
-            else if (old.status !== 'pending' && (force || (old.status === 'dead' && old.due && old.last_error_code !== 'payload_too_large'))) {
+            // force is also used at boot and by sync_request, so it is NOT an
+            // operator retry of an authenticated permanent peer rejection.
+            else if (old.status !== 'pending' && !PERMANENT_ERRORS.has(old.last_error_code)
+                && (force || (old.status === 'dead' && old.due))) {
                 await db.execute(`UPDATE sso_pending_events SET status='pending',delivered_at=NULL,
                     next_attempt_at=IF(?=1,NOW(6),next_attempt_at) WHERE id=?`, [force ? 1 : 0, id]);
             }
@@ -88,7 +84,8 @@ function createCatalogStore(pool) {
                 (SELECT next_attempt_at FROM sso_pending_events WHERE status='pending' ORDER BY sequence LIMIT 1),NOW(6))
                 WHERE singleton=1`);
             return event;
-        });
+        };
+        return connection ? work(connection) : transaction(pool, work);
     }
     async function enqueue(type, payload = {}) {
         if (type === 'roles.sync') return snapshot({ force: true });
@@ -114,7 +111,9 @@ function createCatalogStore(pool) {
             return { token, event: { id: row.id, type: row.kind, payload: JSON.parse(row.payload) }, attempts: row.attempts };
         });
     }
-    async function finish(job, delivered, { permanent = false } = {}) {
+    async function finish(job, delivered, { permanent = false, errorCode = null } = {}) {
+        if (errorCode !== null && !PERMANENT_ERRORS.has(errorCode)) throw new Error('invalid_delivery_error_code');
+        permanent = permanent || errorCode !== null;
         return transaction(pool, async db => {
             const state = await stateRow(db); if (state.lease_token !== job.token || state.lease_event_id !== job.event.id) return false;
             const attempts = Math.min(job.attempts + 1, 50), dead = permanent || (job.event.type !== 'roles.sync' && attempts >= 50);
@@ -122,9 +121,30 @@ function createCatalogStore(pool) {
             await db.execute(`UPDATE sso_pending_events SET status=?,attempts=?,delivered_at=IF(?=1,NOW(6),NULL),
                 next_attempt_at=DATE_ADD(NOW(6),INTERVAL ? SECOND),last_error_code=?
                 WHERE id=? AND status='pending'`, [delivered ? 'delivered' : dead ? 'dead' : 'pending', attempts,
-                delivered ? 1 : 0, seconds, delivered ? null : permanent ? 'payload_too_large' : 'delivery_failed', job.event.id]);
+                delivered ? 1 : 0, seconds, delivered ? null : errorCode || (permanent ? 'payload_too_large' : 'delivery_failed'), job.event.id]);
             await db.execute(`UPDATE sso_catalog_state SET lease_token=NULL,lease_event_id=NULL,lease_until=NULL,
                 next_attempt_at=DATE_ADD(NOW(6),INTERVAL ? SECOND) WHERE singleton=1 AND lease_token=?`, [dead ? 0 : seconds, job.token]);
+            return true;
+        });
+    }
+    async function settlePublishedCatalog(event) {
+        if (!event || event.type !== 'roles.sync' || typeof event.id !== 'string' || !UUID.test(event.id)) throw new Error('invalid_catalog_receipt');
+        const hash = digest({ type: event.type, payload: event.payload });
+        return transaction(pool, async db => {
+            const [[state]] = await db.execute('SELECT event_id,snapshot,lease_token,lease_event_id FROM sso_catalog_state WHERE singleton=1 FOR UPDATE');
+            if (!state || state.event_id !== event.id || (state.lease_event_id === event.id && state.lease_token)) return false;
+            if (digest({ type: 'roles.sync', payload: JSON.parse(state.snapshot) }) !== hash) return false;
+            const [[row]] = await db.execute('SELECT kind,payload_digest,status FROM sso_pending_events WHERE id=? FOR UPDATE', [event.id]);
+            if (!row || row.kind !== 'roles.sync' || row.payload_digest !== hash || !['pending', 'dead', 'delivered'].includes(row.status)) return false;
+            if (row.status !== 'delivered') {
+                const [updated] = await db.execute("UPDATE sso_pending_events SET status='delivered',delivered_at=NOW(6),last_error_code=NULL WHERE id=? AND payload_digest=?", [event.id, hash]);
+                if (updated.affectedRows !== 1) throw new Error('catalog_receipt_unavailable');
+            }
+            // A failed prior pump attempt may have left the singleton on its
+            // backoff. Recompute from remaining work, without disturbing a lease.
+            await db.execute(`UPDATE sso_catalog_state SET next_attempt_at=COALESCE(
+                (SELECT next_attempt_at FROM sso_pending_events WHERE status='pending' ORDER BY sequence LIMIT 1),NOW(6))
+                WHERE singleton=1 AND lease_token IS NULL`);
             return true;
         });
     }
@@ -144,6 +164,6 @@ function createCatalogStore(pool) {
             await redis.zrem('sso:events:out', member);
         }
     }
-    return { snapshot, enqueue, claim, finish, importLegacy };
+    return { snapshot, enqueue, claim, finish, settlePublishedCatalog, importLegacy };
 }
 module.exports = { createCatalogStore, transaction, readCatalog };

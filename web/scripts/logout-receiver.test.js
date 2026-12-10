@@ -19,7 +19,7 @@ function fixture() {
         let handler;
         const dependencies = {
             express: { Router: () => ({ post: (_path,_parser,fn) => { handler=fn; } }) },
-            '../lib/oidc': { verifyEventToken: async () => ({events}) },
+            '../lib/oidc': { backchannelProtocol: () => 1, verifyEventToken: async () => ({events}) },
             '../config/session': { revokeSessionsBySsoSid: async (...args) => { calls.push(args); const work=pending.shift(); if(work)await work; } },
             '../services/redis': { getClient: () => redis }, '../services/ssoEvents': {},
             '../lib/ssoRoleProtocol': { UUID }, '../middleware/ssoEventBody': { eventFormParser: () => ()=>{}, readEventToken: () => 'verified-fixture' },

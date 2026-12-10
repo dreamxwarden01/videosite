@@ -93,20 +93,21 @@ async function updateActivity(sid, { lastSeen, ipAddress, userAgent }, ttlSecond
 }
 
 // Clear a single session from Redis. Caller is responsible for the DB DELETE.
-async function deleteSession(sid, userId) {
+async function deleteSession(sid, userId, { strict = false } = {}) {
     const redis = getClient();
     const tx = redis.multi();
     tx.del(sessionKey(sid));
     tx.srem(DIRTY_SET, sid);
     if (userId) tx.srem(userIndexKey(userId), sid);
-    await tx.exec();
+    const result = await tx.exec();
+    if (strict && (!Array.isArray(result) || result.length !== (userId ? 3 : 2) || result.some(row => !Array.isArray(row) || row[0]))) throw new Error('session_cache_cleanup_failed');
 }
 
 // Cascade-clear: yank all of a user's sessions plus their meta/perms caches.
 // Used on deactivation, password change by admin, and "log out everywhere".
 // Returns the list of sids that were cleared so the caller can DELETE the
 // matching DB rows (or infer "delete all WHERE user_id = ?").
-async function deleteAllForUser(userId) {
+async function deleteAllForUser(userId, { strict = false } = {}) {
     const redis = getClient();
     const sids = await redis.smembers(userIndexKey(userId));
     const tx = redis.multi();
@@ -117,7 +118,8 @@ async function deleteAllForUser(userId) {
     tx.del(userIndexKey(userId));
     tx.del(`user:meta:${userId}`);
     tx.del(`user:perms:${userId}`);
-    await tx.exec();
+    const result = await tx.exec();
+    if (strict && (!Array.isArray(result) || result.length !== sids.length * 2 + 3 || result.some(row => !Array.isArray(row) || row[0]))) throw new Error('session_cache_cleanup_failed');
     return sids;
 }
 

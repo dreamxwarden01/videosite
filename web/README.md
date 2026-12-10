@@ -27,6 +27,53 @@ stored version so an older response cannot replace newer authorization. Upgrade
 DreamSSO's role-event schema and server before upgrading the relying party, and
 preserve synchronization metadata with database backups.
 
+### Signed backchannel v2
+
+`SSO_BACKCHANNEL_PROTOCOL` is an exact process-level `1` or `2` setting (default
+`1`). Configure both peers and every serving instance together after checking
+the database migration and route policies. The effective value is returned as
+`backchannel_protocol` by the existing authenticated `/api/sso/config` endpoint.
+The receiver accepts only that version; a v2 transport or verification failure
+never falls back to v1. This stage still uses Ed25519 and does not establish a
+post-quantum trust floor or rotate existing keys.
+
+Before changing `1` to `2`, drain the old SSO outbox and in-flight deliveries for
+this client, resolve or explicitly reconcile old dead letters, and stop every
+old-version serving instance. Then enable the coordinated version on both peers.
+The v1 non-role completion markers were Redis-only and did not bind payloads;
+v2 deliberately does not reinterpret or overwrite them as durable v2 receipts.
+An installed v2 process refuses startup if migration 056 or its transactional
+receipt table is missing, even though ordinary boot migrations remain lenient.
+
+V2 retains the event URL and form body. HTTP 200 must contain a signed receipt
+binding the exact request token, its JTI and the complete ordered event batch.
+Unsigned 204/errors cannot settle a delivery. SQL mutations and the durable
+receipt's cleanup plan commit together; a second transaction serializes cache
+cleanup and records completion. A lost commit response is retried. Role lineage
+conflicts retain their protective denial and remain retryable. Avatar prefetch
+remains an optional disk cache; its SQL pointer and metadata invalidation are the
+confirmed effects. Permission queries use signed POST bodies at
+`/backchannel/access-state/v2` and signed complete snapshots; response headers
+never supply authority in v2. Existing refresh intervals are unchanged.
+One unavailable event does not prevent later batch members from running; the
+whole batch still receives no completed receipt until every member succeeds.
+For exceptionally large logout groups, SQL session deletion and the terminal SID
+fence commit without retaining an oversized cache-cleanup list. Browser session
+reads always check SQL, so those leftover cache entries cannot authenticate.
+
+Authenticated permanent rejections remain in `sso_pending_events` with a
+`peer_rejected_*` reason. Automatic boot/sync requests do not revive them.
+`node scripts/sso-event-recovery.js status` lists bounded delivery metadata,
+including superseded peer rejections. Invalid local v2 encoding is also retained
+as a terminal diagnostic instead of retrying a catalog forever.
+An operator can schedule one current dead event again with
+`node scripts/sso-event-recovery.js retry EVENT_ID EXPECTED_REASON --confirm`
+after fixing the cause. Both commands require explicit
+`SSO_RECOVERY_DATABASE_URL` and `SSO_RECOVERY_TARGET_LABEL`; neither loads `.env`
+or falls back to the app database. Retry preserves the event ID, payload and
+history and refuses a changed state/reason or obsolete catalog. It does not
+change protocol policy, bypass signature checks or clear receiver receipts.
+
 ## R2 deletion and read-only inventory
 
 Course removal commits its storage cleanup plan and the course cascade in one

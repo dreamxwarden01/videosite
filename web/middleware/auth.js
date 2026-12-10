@@ -99,6 +99,14 @@ async function loadUser(req, res, next) {
             permission_level,
             session_id: sessionId,
         };
+        // Persistent users may not revisit /auth/login for weeks. Retire the
+        // old full-token cookie on their next authenticated API request too.
+        // This middleware remains scoped to /api and /auth; never mount this
+        // cookie write on public JWKS, static assets or the cacheable SPA shell.
+        if (Object.prototype.hasOwnProperty.call(req.cookies, 'oidc_idt')) {
+            res.clearCookie('oidc_idt', { path: '/', httpOnly: true,
+                secure: process.env.OIDC_COOKIE_SECURE !== 'false', sameSite: 'lax' });
+        }
     } catch (err) {
         console.error('Error loading user session:', err.message);
         res.clearCookie(SESSION_COOKIE);

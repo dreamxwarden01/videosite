@@ -53,4 +53,21 @@ async function applyAvatar(hexId, file) {
     return true;
 }
 
-module.exports = { applyAvatar, readOrFetch, FILE_RE };
+// v2 staging stores this plan with the inbox receipt in the caller's SQL tx.
+// Replaying pending effects never repeats an old avatar write over a newer one.
+async function stageAvatar(hexId, file, connection) {
+    if (!connection) throw new Error('event_transaction_required');
+    if (file !== null && !FILE_RE.test(file)) throw new Error('invalid_avatar');
+    const [[row]] = await connection.execute('SELECT sso_avatar FROM users WHERE user_id = ? FOR UPDATE', [idBuf(hexId)]);
+    if (!row) return null;
+    if (row.sso_avatar !== file) await connection.execute('UPDATE users SET sso_avatar = ? WHERE user_id = ?', [file, idBuf(hexId)]);
+    return { userId: hexId, old: row.sso_avatar || null, file };
+}
+async function finishAvatar(plan) {
+    // Always retry invalidation, including old===new after a prior cache error.
+    await userCache.invalidate(plan.userId);
+    if (plan.old && plan.old !== plan.file) await removeLocal(plan.old);
+    if (plan.file) readOrFetch(plan.file).catch(() => {});
+}
+
+module.exports = { applyAvatar, stageAvatar, finishAvatar, readOrFetch, FILE_RE };

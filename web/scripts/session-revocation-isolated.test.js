@@ -59,7 +59,7 @@ test('VideoSite session SQL authority with real production typecast and Redis', 
             return db.execute(mapSql(sql), args);
         },
         query: (sql, args) => db.query(mapSql(sql), args),
-        beginTransaction: () => db.beginTransaction(), commit: () => db.commit(), rollback: () => db.rollback(), release: () => db.release(),
+        beginTransaction: () => db.beginTransaction(), commit: () => db.commit(), rollback: () => db.rollback(), release: () => db.release(), destroy: () => db.destroy(),
     });
     const membershipQueries = [];
     const fixturePool = { execute: (sql, args) => {
@@ -73,7 +73,7 @@ test('VideoSite session SQL authority with real production typecast and Redis', 
     } };
     const cache = load('services/cache/sessionCache.js', { '../redis': { getClient: () => redis } });
     const protocol = load('lib/ssoRoleProtocol.js', { 'node:crypto': crypto });
-    const catalog = load('services/ssoCatalogStore.js', { 'node:crypto': crypto, '../lib/ssoRoleProtocol': protocol });
+    const catalog = load('services/ssoCatalogStore.js', { 'node:crypto': crypto, '../lib/ssoRoleProtocol': protocol, '../lib/sqlTransaction': require('../lib/sqlTransaction') });
     const reload = (clock = Date) => load('config/session.js', { crypto, './database': { getPool: () => fixturePool, idBuf: database.idBuf },
         '../services/cache/sessionCache': cache, '../services/cache/settingsCache': settings, '../services/ssoCatalogStore': catalog }, { Date: clock });
     const sessions = reload();

@@ -1221,6 +1221,10 @@ async function runMigrations({ strict = false } = {}) {
                 id: '055_attachment_upload_batches',
                 up: async () => require('./attachmentBatchMigration').migrateAttachmentBatches(pool),
             },
+            {
+                id: '056_signed_sso_event_receipts',
+                up: async () => require('./ssoEventV2Migration').migrateSsoEventV2(pool),
+            },
         ];
 
         for (const migration of migrations) {

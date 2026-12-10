@@ -11,7 +11,7 @@ const SUB = '00000000-0000-4000-8000-000000000001';
 const SID = '00000000-0000-4000-8000-000000000010';
 const OTHER_SID = '00000000-0000-4000-8000-000000000020';
 const TTL = 600000;
-function fixture() {
+function fixture({ token = 'synthetic-token' } = {}) {
     let now = 1800000000000, sequence = 0, exchanged = 0;
     const routes = new Map(), jar = { sid: 'local-original', oidc_idt: 'synthetic-hint' }, stamps = [];
     let current = { session_id: jar.sid, user_id: USER };
@@ -29,9 +29,9 @@ function fixture() {
         express: { Router: () => ({ get: (name, handler) => routes.set(name, handler), post() {} }) },
         '../lib/oidc': {
             beginFlow: () => ({ verifier: 'synthetic-verifier', challenge: 'synthetic-challenge', state: 'flowstate' + (++sequence), nonce: 'synthetic-nonce' }),
-            authorizeUrl: ({ extra }) => '/synthetic-authorize?stepup=' + (extra?.stepup || ''),
-            exchangeCode: async (code, verifier) => { assert.equal(code, 'synthetic-code'); assert.equal(verifier, 'synthetic-verifier'); exchanged++; await exchangeHook(); return { id_token: 'synthetic-token' }; },
-            verifyIdToken: async (token, nonce) => { assert.equal(token, 'synthetic-token'); assert.equal(nonce, 'synthetic-nonce'); return claims; },
+            authorizeUrl: ({ extra }) => { assert.equal(extra?.id_token_hint, undefined); return '/synthetic-authorize?stepup=' + (extra?.stepup || ''); },
+            exchangeCode: async (code, verifier) => { assert.equal(code, 'synthetic-code'); assert.equal(verifier, 'synthetic-verifier'); exchanged++; await exchangeHook(); return { id_token: token }; },
+            verifyIdToken: async (value, nonce) => { assert.equal(value, token); assert.equal(nonce, 'synthetic-nonce'); return claims; },
         },
         '../config/session': sessionDeps,
         '../middleware/stepup': { STEPUP_METHODS: ['totp', 'passkey'], STEPUP_WINDOW_MS: TTL },
@@ -43,12 +43,12 @@ function fixture() {
         { Date: Clock, process: { env: {} }, console: { error() {}, warn() {} } }, { filename: file })(
         name => { assert.ok(Object.hasOwn(dependencies, name), 'unexpected dependency ' + name); return dependencies[name]; }, module, module.exports);
     async function request(route, query) {
-        const cookies = { ...jar }, changed = [], cleared = [];
+        const cookies = { ...jar }, changed = [], cleared = [], clearOptions = [];
         const res = { locals: { user: current }, redirect(value) { this.location = value; return this; },
             cookie(name, value, options) { jar[name] = value; changed.push([name, options]); },
-            clearCookie(name) { delete jar[name]; cleared.push(name); } };
+            clearCookie(name, options) { delete jar[name]; cleared.push(name); clearOptions.push([name, options]); } };
         await routes.get(route)({ query, cookies, headers: { host: 'synthetic.invalid' } }, res);
-        return { ...res, changed, cleared };
+        return { ...res, changed, cleared, clearOptions };
     }
     return {
         jar, stamps, get exchanged() { return exchanged; }, get current() { return current; },
@@ -77,8 +77,21 @@ test('fresh step-up binds local session, original master SID and actual proof ti
     assert.equal(f.stamps.length, 1); assert.equal(f.stamps[0][0], 'local-original'); assert.equal(f.stamps[0][1], 'totp');
     assert.equal(f.stamps[0][2].authenticatedAt.getTime(), (f.now - 45000));
     assert.equal(f.stamps[0][2].ssoSid, SID); assert.equal(f.stamps[0][2].userId, USER);
-    assert.equal(f.jar.sid, 'local-original'); assert.equal(f.jar.oidc_idt, 'synthetic-hint');
+    assert.equal(f.jar.sid, 'local-original'); assert.equal(f.jar.oidc_idt, undefined);
     assert.equal(r.changed.length, 0); assert.deepEqual(r.cleared, [s.name]);
+});
+
+test('large ID tokens never become a step-up hint or browser cookie, and legacy root cookie is retired', async () => {
+    const token = 'synthetic.' + 'x'.repeat(16000) + '.signature';
+    const f = fixture({ token }); f.jar.oidc_idt = token;
+    const s = await f.start();
+    assert.equal(f.jar.oidc_idt, undefined);
+    assert.deepEqual(JSON.parse(JSON.stringify(s.res.clearOptions)), [['oidc_idt', { path: '/', httpOnly: true, secure: true, sameSite: 'lax' }]]);
+    assert.ok(s.res.location.length < 200); assert.ok(!s.res.location.includes(token));
+    const r = await f.callback(s);
+    assert.match(r.location, /stepup=done$/); assert.ok(!r.location.includes(token));
+    assert.ok(!r.changed.some(([name]) => name === 'oidc_idt'));
+    assert.equal(f.jar.sid, 'local-original'); assert.equal(f.stamps.length, 1);
 });
 
 for (const [name, change] of [

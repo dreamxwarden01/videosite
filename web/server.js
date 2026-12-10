@@ -1,5 +1,6 @@
 require('dotenv').config();
 const express = require('express');
+require('./lib/ssoProtocolPolicy'); // Reject invalid protocol configuration before serving requests.
 const path = require('path');
 const fs = require('fs');
 const morgan = require('morgan');
@@ -353,6 +354,9 @@ async function initialize() {
         } catch (err) {
             if (shuttingDown) throw err;
             console.error('Failed to run migrations:', safeError(err));
+        }
+        if (require('./lib/ssoProtocolPolicy').BACKCHANNEL_PROTOCOL === 2) {
+            await require('./db/ssoEventV2Migration').assertSsoEventV2Ready(require('./config/database').getPool());
         }
     }
 

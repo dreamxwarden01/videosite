@@ -51,6 +51,7 @@ router.get('/sso/config', async (req, res) => {
     // derived, view-only (videosite's own endpoints — register these at the SSO)
     callback: base ? base + '/auth/callback' : process.env.OIDC_REDIRECT_URI || '',
     backchannel: base ? base + '/backchannel/events' : '',
+    backchannel_protocol: oidc.backchannelProtocol(),
     jwks: base ? base + '/.well-known/jwks.json' : '',
     client_key: await oidc.clientKeyInfo().catch(() => null),
   });

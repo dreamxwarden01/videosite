@@ -127,6 +127,7 @@ function serverFixture(options = {}) {
         morgan, compression: noOp, 'cookie-parser': noOp,
         './config/session': { cleanExpiredSessions: async () => {} },
         './lib/backgroundTasks': backgroundTasks,
+        './lib/ssoProtocolPolicy': { BACKCHANNEL_PROTOCOL: 1 },
         './routes/publicJwks': { publicJwksRouter: noOp },
         './routes/fonts': { fontsRouter: noOp },
         './middleware/ssoEventBody': { eventFormParser: noOp },
@@ -340,10 +341,11 @@ test('SSO shutdown finishes its claimed durable job and takes no next claim', as
         claim: async () => { claims++; return { event: { id: 'synthetic' } }; },
         finish: async () => { finishes++; return true; } };
     const events = load('services/ssoEvents.js', {
-        '../lib/backgroundTasks': tasks, '../lib/oidc': { signEventToken: async () => 'synthetic', ssoEventsUrl: () => 'https://example.invalid' },
+        '../lib/backgroundTasks': tasks, '../lib/oidc': { backchannelProtocol: () => 1, signEventToken: async () => 'synthetic', ssoEventsUrl: () => 'https://example.invalid' },
         './s2sFetch': { s2sFetch: () => transport.promise }, './redis': { getClient: () => ({}) },
         '../config/database': { getPool: () => ({}) }, './ssoCatalogStore': { createCatalogStore: () => store },
         '../lib/ssoRoleProtocol': { EVENT_TOKEN_LIMIT: 100 },
+        '../lib/ssoProtocolV2': require('../lib/ssoProtocolV2'),
     }, { AbortSignal, URLSearchParams });
     const draining = events.drain(); await turn();
     let stopped = false; const done = tasks.stop().then(() => { stopped = true; });

@@ -39,13 +39,13 @@ async function getSetting(key, defaultValue = null) {
     return require('./cache/settingsCache').getSetting(key, defaultValue);
 }
 
-async function setSetting(key, value) {
-    const pool = getPool();
+async function setSetting(key, value, { connection = null, invalidate = true } = {}) {
+    const pool = connection || getPool();
     await pool.execute(
         'INSERT INTO site_settings (setting_key, setting_value) VALUES (?, ?) ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value)',
         [key, value]
     );
-    await require('./cache/settingsCache').invalidate();
+    if (invalidate) await require('./cache/settingsCache').invalidate();
 }
 
 // ---------------------------------------------------------------------------

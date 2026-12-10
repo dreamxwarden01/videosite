@@ -124,7 +124,7 @@ function fixture() {
     } };
     Object.assign(pool, { getConnection: async () => pool, query: async () => [], beginTransaction: async () => {}, commit: async () => {}, rollback: async () => {}, release() {} });
     const protocol = load('lib/ssoRoleProtocol.js', { 'node:crypto': crypto });
-    const catalog = load('services/ssoCatalogStore.js', { 'node:crypto': crypto, '../lib/ssoRoleProtocol': protocol });
+    const catalog = load('services/ssoCatalogStore.js', { 'node:crypto': crypto, '../lib/ssoRoleProtocol': protocol, '../lib/sqlTransaction': require('../lib/sqlTransaction') });
     const cache = load('services/cache/sessionCache.js', { '../redis': { getClient: () => redis } });
     const reloadSessions = () => load('config/session.js', { crypto, './database': { getPool: () => pool, idBuf: id => Buffer.from(id, 'hex') },
         '../services/cache/sessionCache': cache, '../services/cache/settingsCache': settings, '../services/ssoCatalogStore': catalog }, { Date: sessionClock });
@@ -137,8 +137,8 @@ function fixture() {
         '../services/ssoRoleAuthority': { service: () => ({ sessionState: async () => authority, completeEffects: async () => {} }) },
         '../lib/ssoRoleProtocol': protocol, '../services/ssoActivity': { reportActivity: async () => {} },
         '../services/userService': { invalidateUserCaches: async () => {} },
-    });
-    return { now, uid, sid, ssoSid, row, rows, states, redis, cache, sessions, authority, reloadSessions,
+    }, { process: { env: {} } });
+    return { now, uid, sid, ssoSid, row, rows, states, redis, cache, sessions, authority, reloadSessions, auth,
         settingsGate() { settingsBarrier = barrier(); return settingsBarrier; },
         deletionGate() { deletionBarrier = barrier(); return deletionBarrier; },
         stepupLockGate() { stepupLockBarrier = barrier(); return stepupLockBarrier; },
@@ -149,12 +149,13 @@ function fixture() {
                 ipAddress: data.ip_address, userAgent: data.user_agent, ssoExpiresAt: data.sso_expires_at,
                 ssoSid: data.sso_sid, roleGeneration: data.sso_role_generation }, 3600);
         },
-        async authorize(id = sid) {
-            const res = { locals: {}, clearCookie() {}, status(code) { this.statusCode = code; return this; }, json() { return this; } };
-            const req = { cookies: { sid: id }, headers: {}, socket: { remoteAddress: '127.0.0.1' }, originalUrl: '/api/fixture' };
+        async authorize(id = sid, extraCookies = {}) {
+            const cleared = [];
+            const res = { locals: {}, clearCookie(name, options) { cleared.push({ name, options }); }, status(code) { this.statusCode = code; return this; }, json() { return this; } };
+            const req = { cookies: { ...extraCookies, sid: id }, headers: {}, socket: { remoteAddress: '127.0.0.1' }, originalUrl: '/api/fixture' };
             await auth.loadUser(req, res, () => {});
             let admitted = false; auth.requireAuth(req, res, () => { admitted = true; });
-            return { admitted, user: res.locals.user, status: res.statusCode || 200 };
+            return { admitted, user: res.locals.user, status: res.statusCode || 200, cleared };
         },
     };
 }
@@ -192,6 +193,63 @@ test('existing SQL-less cache is rejected even when its user, expiry and role ge
     assert.equal(await f.sessions.getSessionById(f.sid), null);
     assert.equal((await f.authorize()).admitted, false);
     assert.equal(await f.cache.getSession(f.sid), null);
+});
+
+test('persistent API sessions retire the old ID-token cookie without replacing or deleting the session', async () => {
+    const f = fixture(); await f.seedCache();
+    const result = await f.authorize(f.sid, { oidc_idt: 'synthetic.' + 'x'.repeat(16000) });
+    assert.equal(result.admitted, true); assert.equal(result.user.session_id, f.sid); assert.ok(f.rows.has(f.sid));
+    assert.deepEqual(JSON.parse(JSON.stringify(result.cleared)), [{ name: 'oidc_idt', options: {
+        path: '/', httpOnly: true, secure: true, sameSite: 'lax',
+    } }]);
+    assert.equal((await f.authorize()).cleared.length, 0);
+    assert.equal((await f.authorize(null, { oidc_idt: 'legacy' })).cleared.length, 0);
+});
+
+test('production auth mount scope leaves public JWKS and static assets cookie-free without session reads', async () => {
+    const http = require('node:http'), os = require('node:os');
+    const express = require('express'), cookieParser = require('cookie-parser');
+    const { publicJwksRouter } = require('../routes/publicJwks');
+    const f = fixture(), app = express(), root = fs.mkdtempSync(path.join(os.tmpdir(), 'video-cookie-scope-'));
+    const assets = path.join(root, 'client', 'dist', 'assets'); fs.mkdirSync(assets, { recursive: true });
+    fs.writeFileSync(path.join(assets, 'fixture.js'), '/* synthetic static asset */');
+    const source = fs.readFileSync(path.join(__dirname, '../server.js'), 'utf8');
+    const publicMount = source.match(/^app\.use\(require\('\.\/routes\/publicJwks'\)\.publicJwksRouter\(\)\);$/m)?.[0];
+    const staticMount = source.match(/app\.use\('\/assets', express\.static\([\s\S]*?\n\}\)\);/)?.[0];
+    const authMounts = source.split('\n').filter(line => /^app\.use\(.*\bloadUser\b/.test(line));
+    assert.ok(publicMount); assert.ok(staticMount);
+    assert.deepEqual(authMounts, ["app.use('/api', loadUser);", "app.use('/auth', loadUser);"]);
+    const context = { app, express, path, __dirname: root, loadUser: (req, res, next) => Promise.resolve(f.auth.loadUser(req, res, next)),
+        require: id => { assert.equal(id, './routes/publicJwks'); return { publicJwksRouter: () => publicJwksRouter(async () => ({ keys: [] })) }; } };
+    vm.runInNewContext(publicMount, context);
+    app.use(cookieParser());
+    vm.runInNewContext(staticMount + '\n' + authMounts.join('\n'), context);
+    app.get('/api/me', (_req, res) => res.json({ authenticated: !!res.locals.user }));
+    const server = http.createServer(app);
+    try {
+        await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
+        const request = route => new Promise((resolve, reject) => {
+            const req = http.get({ host: '127.0.0.1', port: server.address().port, path: route,
+                headers: { cookie: `sid=${f.sid}; oidc_idt=synthetic-legacy-token` } }, res => {
+                res.resume(); res.on('end', () => resolve(res)); res.on('error', reject);
+            }); req.on('error', reject);
+        });
+        for (const route of ['/.well-known/jwks.json', '/assets/fixture.js']) {
+            const response = await request(route);
+            assert.equal(response.statusCode, 200); assert.match(response.headers['cache-control'], /^public,/);
+            assert.equal(response.headers['set-cookie'], undefined);
+        }
+        assert.equal(f.membershipReads(), 0);
+        const authenticated = await request('/api/me');
+        assert.equal(authenticated.statusCode, 200); assert.ok(f.membershipReads() > 0);
+        assert.equal(authenticated.headers['set-cookie'].length, 1);
+        assert.match(authenticated.headers['set-cookie'][0], /^oidc_idt=; Path=\//);
+        assert.ok(!authenticated.headers['set-cookie'][0].includes('synthetic-legacy-token'));
+    } finally {
+        server.closeAllConnections();
+        if (server.listening) await new Promise(resolve => server.close(resolve));
+        fs.rmSync(root, { recursive: true, force: true });
+    }
 });
 test('every warm-cache read consults SQL and returns SQL authentication fields with live cached activity', async () => {
     const f = fixture(); await f.seedCache();

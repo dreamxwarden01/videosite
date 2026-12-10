@@ -22,6 +22,8 @@ let CLIENT_ID    = process.env.OIDC_CLIENT_ID || 'videosite';
 let REDIRECT_URI = process.env.OIDC_REDIRECT_URI;
 let INTERNAL     = process.env.SSO_INTERNAL || ISSUER;
 let POST_LOGOUT  = process.env.OIDC_POST_LOGOUT_REDIRECT;
+const backchannelProtocol = () => require('./ssoProtocolPolicy').BACKCHANNEL_PROTOCOL;
+const protocolV2 = () => require('./ssoProtocolV2');
 
 // Resolved at CALL time, not import time: a fresh install boots with no .env at
 // all, and the installer writes OIDC_CLIENT_KEY_FILE into it mid-run. Capturing
@@ -130,8 +132,12 @@ function hasClientKey() {
 }
 async function jwks() {
   if (_jwks) return _jwks;
-  const { createRemoteJWKSet } = await jose();
-  _jwks = createRemoteJWKSet(new URL(INTERNAL + '/jwks'));
+  const { createRemoteJWKSet, customFetch } = await jose();
+  // An older/incompatible jose without this symbol would silently use its
+  // unbounded default fetch. Reject the configuration instead of bypassing it.
+  if (typeof customFetch !== 'symbol') throw Object.assign(new Error('SSO public key loading is unavailable.'), { code: 'sso_jwks_transport_unavailable' });
+  const { fetchSsoPublicJwks } = require('./ssoPublicJwks');
+  _jwks = createRemoteJWKSet(new URL(INTERNAL + '/jwks'), { [customFetch]: fetchSsoPublicJwks });
   return _jwks;
 }
 
@@ -191,8 +197,11 @@ async function exchangeCode(code, verifier) {
 
 // Verify the id_token signature + iss/aud, and bind the nonce.
 async function verifyIdToken(idToken, expectedNonce) {
+  if (typeof expectedNonce !== 'string' || !expectedNonce) throw new Error('nonce_mismatch');
   const { jwtVerify } = await jose();
-  const { payload } = await jwtVerify(idToken, await jwks(), { issuer: ISSUER, audience: CLIENT_ID });
+  const { payload } = await jwtVerify(idToken, await jwks(), {
+    issuer: ISSUER, audience: CLIENT_ID, algorithms: ['EdDSA'], typ: 'JWT',
+  });
   if (payload.nonce !== expectedNonce) throw new Error('nonce_mismatch');
   return payload; // sub, preferred_username, name, email, email_verified, auth_time, acr, amr, ...
 }
@@ -202,11 +211,14 @@ async function userinfo(accessToken) {
   return r.ok ? r.json() : null;
 }
 
-// Verify an OIDC back-channel logout token (signed by the SSO, same JWKS as the
-// id_token). Throws on anything off; returns the payload (with sid/sub) on success.
+// Reserved for standard OIDC logout tokens; current DreamSSO logout deliveries
+// use verifyEventToken instead. Do not accept a generic ID/access/event token
+// through this dormant helper just because it shares the issuer and key set.
 async function verifyLogoutToken(token) {
   const { jwtVerify } = await jose();
-  const { payload } = await jwtVerify(token, await jwks(), { issuer: ISSUER, audience: CLIENT_ID });
+  const { payload } = await jwtVerify(token, await jwks(), {
+    issuer: ISSUER, audience: CLIENT_ID, algorithms: ['EdDSA'], typ: 'logout+jwt',
+  });
   const ev = payload.events && payload.events['http://schemas.openid.net/event/backchannel-logout'];
   if (!ev) throw new Error('not_a_logout_token');
   if ('nonce' in payload) throw new Error('nonce_present'); // logout tokens MUST NOT carry a nonce
@@ -215,12 +227,11 @@ async function verifyLogoutToken(token) {
 }
 
 // RP-initiated logout. SSO discovery: end_session_endpoint = /logout.
-function endSessionUrl(idTokenHint) {
+function endSessionUrl() {
   const u = new URL(ISSUER + '/logout');
   u.search = new URLSearchParams({
     post_logout_redirect_uri: POST_LOGOUT,
     client_id: CLIENT_ID,
-    ...(idTokenHint ? { id_token_hint: idTokenHint } : {}),
   }).toString();
   return u.toString();
 }
@@ -230,7 +241,9 @@ function endSessionUrl(idTokenHint) {
 // Sign an outbound envelope: {iss=sub=client, aud=issuer, iat, exp=+120s, jti,
 // events: [{id, type, payload}...]} — the RP->SSO mirror of the SSO's signed
 // event envelope, using the same registered client key as private_key_jwt.
-async function signEventToken(events) {
+async function signEventToken(events, protocol = backchannelProtocol()) {
+  if (protocol === 2) return protocolV2().signEventsV2(events, { issuer: CLIENT_ID, ...await clientKey() }, ISSUER);
+  if (protocol !== 1) throw new Error('invalid_backchannel_protocol');
   const { SignJWT } = await jose();
   const {kid,key} = await clientKey();
   const now = Math.floor(Date.now() / 1000);
@@ -250,17 +263,28 @@ async function signEventToken(events) {
 // authorises destroying a session — and they must not be substitutable for each
 // other just because both are validly signed.
 async function verifySsoToken(token, typ) {
+  if (!['events+jwt', 'verdict+jwt'].includes(typ)) throw new Error('unsupported_sso_token_type');
   const { jwtVerify } = await jose();
   const { payload } = await jwtVerify(token, await jwks(), {
-    issuer: ISSUER, audience: CLIENT_ID, clockTolerance: 10, maxTokenAge: '5 minutes', typ,
+    issuer: ISSUER, audience: CLIENT_ID, algorithms: ['EdDSA'], clockTolerance: 10, maxTokenAge: '5 minutes', typ,
   });
   return payload;
 }
 
 // Verify an inbound envelope from the SSO (its JWKS; audience = us).
-async function verifyEventToken(token) {
+async function verifyEventToken(token, protocol = backchannelProtocol()) {
   if (typeof token !== 'string' || !token || token.length > 262144) throw new Error('invalid_event_token');
+  if (protocol === 2) return protocolV2().verifyEventsV2(token, await jwks(), { issuer: ISSUER, audience: CLIENT_ID });
+  if (protocol !== 1) throw new Error('invalid_backchannel_protocol');
   return verifySsoToken(token, 'events+jwt');
+}
+
+async function signEventReceipt(binding, result, errorCode) {
+  return protocolV2().signReceiptV2(binding, { issuer: CLIENT_ID, ...await clientKey() }, result, errorCode);
+}
+async function verifyEventReceipt(response, requestToken) {
+  const token = await protocolV2().receiptTokenFromResponse(response);
+  return protocolV2().verifyReceiptV2(token, requestToken, await jwks(), { issuer: ISSUER, audience: CLIENT_ID });
 }
 
 // Signed read, with the authority version carried in response headers from the
@@ -268,6 +292,19 @@ async function verifyEventToken(token) {
 async function fetchAccessState(sub) {
   const protocol = require('./ssoRoleProtocol');
   sub = protocol.subject(sub);
+  if (backchannelProtocol() === 2) {
+    const v2 = protocolV2();
+    const token = await v2.signAccessQueryV2([sub], { issuer: CLIENT_ID, ...await clientKey() }, ISSUER);
+    const response = await s2sFetch(INTERNAL + v2.ACCESS_V2_PATH, { method: 'POST',
+      headers: { 'content-type': 'application/jwt' }, body: token, redirect: 'manual', signal: AbortSignal.timeout(5000) });
+    const reply = await v2.accessTokenFromResponse(response);
+    const snapshot = await v2.verifyAccessReplyV2(reply, token, await jwks(), { issuer: ISSUER, audience: CLIENT_ID });
+    const state = snapshot.subjects[0], role = protocol.roleId(state.rp.role_id);
+    const authorityVersion = snapshot.authority === null ? null : protocol.version(snapshot.authority.epoch, snapshot.authority.revision);
+    return { roleId: ['unknown_role', 'no_access'].includes(state.rp.access) ? null : role,
+      version: authorityVersion, accountStatus: state.account.status,
+      allowed: state.allowed && state.account.status === 'active' && state.rp.catalog_synced && state.rp.access === 'allowed' && role !== null };
+  }
   const route = '/backchannel/access-state', requestId = crypto.randomUUID();
   const { SignJWT } = await jose();
   const {kid,key} = await clientKey(), now = Math.floor(Date.now() / 1000);
@@ -329,4 +366,4 @@ async function publicJwks() {
   const {state,at}=await keyView();return projectJwks(state,at);
 }
 
-module.exports = { loadConfig, beginFlow, authorizeUrl, exchangeCode, verifyIdToken, userinfo, verifyLogoutToken, endSessionUrl, signEventToken, verifyEventToken, verifySsoToken, ssoEventsUrl, ssoActivityUrl, signClientAssertion, publicJwks, fetchAccessState, fetchInternalAvatar, rotateClientKey, clientKeyInfo, ensureClientKey, hasClientKey };
+module.exports = { loadConfig, beginFlow, authorizeUrl, exchangeCode, verifyIdToken, userinfo, verifyLogoutToken, endSessionUrl, backchannelProtocol, signEventToken, verifyEventToken, signEventReceipt, verifyEventReceipt, verifySsoToken, ssoEventsUrl, ssoActivityUrl, signClientAssertion, publicJwks, fetchAccessState, fetchInternalAvatar, rotateClientKey, clientKeyInfo, ensureClientKey, hasClientKey };

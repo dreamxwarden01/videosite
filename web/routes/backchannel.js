@@ -29,14 +29,31 @@ const localUserId = (sub) => sub.replace(/-/g, '').toLowerCase();
 
 router.post('/backchannel/events', eventFormParser(), async (req, res) => {
     res.set('Cache-Control', 'no-store');
+    const protocol = oidc.backchannelProtocol();
+    if (protocol === 2 && !req.is('application/x-www-form-urlencoded')) return res.status(415).json({ error: 'unsupported_media_type' });
     const token = readEventToken(req.body);
     if (!token) return res.status(400).json({ error: 'missing_event_token' });
 
     let payload;
     try {
-        payload = await oidc.verifyEventToken(token);
+        payload = await oidc.verifyEventToken(token, protocol);
     } catch (err) {
         return res.status(401).json({ error: 'invalid_token' });
+    }
+    if (protocol === 2) {
+        // The verifier returned the exact authenticated request binding. No
+        // receipt is signed for an unauthenticated/malformed generic envelope.
+        const { productionInbox, EventRejected } = require('../services/ssoEventInboxV2');
+        let result = 'completed', errorCode;
+        try { await productionInbox().process(payload); }
+        catch (error) {
+            if (!(error instanceof EventRejected)) return res.status(503).json({ error: 'events_unavailable' });
+            result = 'rejected'; errorCode = error.code;
+        }
+        try {
+            const receipt = await oidc.signEventReceipt(payload, result, errorCode);
+            return res.status(200).json({ receipt_token: receipt });
+        } catch { return res.status(503).json({ error: 'receipt_unavailable' }); }
     }
     const events = payload.events;
     if (!Array.isArray(events) || events.length === 0 || events.length > 100) {
