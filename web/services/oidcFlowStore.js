@@ -1,5 +1,6 @@
 'use strict';
 const crypto = require('node:crypto');
+const { createAdmittedFlowCreator } = require('../lib/flowAdmission');
 const TTL_MS = 10 * 60 * 1000, OPAQUE = /^[A-Za-z0-9_-]{43}$/, STATE = /^[A-Za-z0-9_-]{8,128}$/;
 const SECRET = /^[A-Za-z0-9_-]{43,128}$/, NONCE = /^[A-Za-z0-9_-]{22,128}$/, UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 class OidcFlowUnavailable extends Error { constructor() { super('Authentication flow storage is unavailable.'); this.code = 'oidc_flow_unavailable'; } }
@@ -82,4 +83,4 @@ function createOidcFlowStore({ getRedis, now = () => Date.now() } = {}) {
  };
 }
 const store = createOidcFlowStore({ getRedis: () => require('./redis').getClient() });
-module.exports = { createOidcFlowStore, OidcFlowUnavailable, TTL_MS, saveFlow: flow => store.saveFlow(flow), consumeFlow: (token, state) => store.consumeFlow(token, state) };
+module.exports = { createOidcFlowStore, OidcFlowUnavailable, TTL_MS, saveFlow: createAdmittedFlowCreator(flow => store.saveFlow(flow)), consumeFlow: (token, state) => store.consumeFlow(token, state) };

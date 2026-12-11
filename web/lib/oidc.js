@@ -41,6 +41,26 @@ function jose() { return (_josePromise ||= import('jose')); }
 // Cached client signing key (private_key_jwt) + remote JWKS resolver.
 let _clientKey, _jwks;
 
+// Trusted bootstrap identity is immutable for this process. Validate proposed
+// normalized settings before persistence, so a rejected edit cannot break the
+// next required-profile boot. Other settings (including the account portal)
+// remain editable. No key selection, network request or fallback is involved.
+function pinnedConfigurationErrors(updates) {
+  if (!pqExpected) return {};
+  const errors = {}, fixed = 'This value is fixed by the server configuration.';
+  if (Object.hasOwn(updates, 'sso_issuer') && updates.sso_issuer !== pqExpected.peer) errors.sso_issuer = fixed;
+  if (Object.hasOwn(updates, 'sso_client_id') && updates.sso_client_id !== pqExpected.issuer) errors.sso_client_id = fixed;
+  const origin = new URL(pqExpected.origin);
+  if (Object.hasOwn(updates, 'site_protocol') && updates.site_protocol !== origin.protocol.slice(0, -1)) errors.site_protocol = fixed;
+  if (Object.hasOwn(updates, 'site_hostname')) {
+    try {
+      const proposed = new URL(origin.protocol + '//' + updates.site_hostname);
+      if (updates.site_hostname !== origin.host || proposed.origin !== origin.origin || proposed.pathname !== '/' || proposed.username || proposed.password || proposed.search || proposed.hash) errors.site_hostname = fixed;
+    } catch { errors.site_hostname = fixed; }
+  }
+  return errors;
+}
+
 // Overlay editable connection params from site_settings (env fallback when a
 // setting is unset/blank). Resets the cached JWKS resolver in case the back-
 // channel host changed. Safe before settings exist — keeps env defaults.
@@ -342,4 +362,4 @@ async function publicJwks() {
   const {state,at}=await keyView();return projectJwks(state,at);
 }
 
-module.exports = { installPqRuntime, loadConfig, beginFlow, authorizeUrl, exchangeCode, verifyIdToken, verifyIdTokenWithEvidence, userinfo, verifyLogoutToken, endSessionUrl, backchannelProtocol, signEventToken, verifyEventToken, signEventReceipt, verifyEventReceipt, verifySsoToken, ssoEventsUrl, ssoActivityUrl, signClientAssertion, publicJwks, fetchAccessState, fetchInternalAvatar, rotateClientKey, clientKeyInfo, ensureClientKey, hasClientKey };
+module.exports = { installPqRuntime, loadConfig, pinnedConfigurationErrors, beginFlow, authorizeUrl, exchangeCode, verifyIdToken, verifyIdTokenWithEvidence, userinfo, verifyLogoutToken, endSessionUrl, backchannelProtocol, signEventToken, verifyEventToken, signEventReceipt, verifyEventReceipt, verifySsoToken, ssoEventsUrl, ssoActivityUrl, signClientAssertion, publicJwks, fetchAccessState, fetchInternalAvatar, rotateClientKey, clientKeyInfo, ensureClientKey, hasClientKey };

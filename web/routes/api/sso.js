@@ -78,10 +78,15 @@ router.put('/sso/config', async (req, res) => {
     else if (def.rule === 'host' && !isHostUrl(v)) errors[k] = 'Enter a valid hostname or IP address (no spaces, slashes, or path)';
   }
   if (Object.keys(errors).length) return res.status(422).json({ errors });
+  const updates = {};
   for (const [k, def] of Object.entries(EDITABLE)) {
     const v = String(body[k]).trim();
-    await setSetting(def.key, def.rule === 'host' ? normalizeHostUrl(v) : v);
+    updates[def.key] = def.rule === 'host' ? normalizeHostUrl(v) : v;
   }
+  const pinned = oidc.pinnedConfigurationErrors(updates);
+  for (const [field, def] of Object.entries(EDITABLE)) if (pinned[def.key]) errors[field] = pinned[def.key];
+  if (Object.keys(errors).length) return res.status(422).json({ errors });
+  for (const [key, value] of Object.entries(updates)) await setSetting(key, value);
   await oidc.loadConfig(); // apply to the live OIDC flow immediately
   res.status(204).end();
 });

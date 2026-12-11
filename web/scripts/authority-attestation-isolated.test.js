@@ -3,8 +3,8 @@ const test = require('node:test'), assert = require('node:assert/strict'), crypt
 const { withVideoAttestation } = require('../services/authorityAttestation');
 const enabled = process.env.VS_SSO_ISOLATED_TEST === '1';
 test('VideoSite full-scope operator attestation never mutates role generations, projections or outbox state', { skip: !enabled }, async t => {
- const address = new URL(process.env.VS_TEST_DB_URI || 'invalid:');
- if (address.protocol !== 'mysql:' || address.hostname !== '127.0.0.1' || !/^\/vs_sso_test_[a-z0-9_]+$/.test(address.pathname)) throw Error('Disposable fixture required.');
+ const address = new URL(process.env.VS_ATTESTATION_DB_URI || 'invalid:');
+ if (address.protocol !== 'mysql:' || address.hostname !== '127.0.0.1' || !/^\/vs_sso_test_attestation_[a-f0-9]{32}$/.test(address.pathname)) throw Error('Disposable fixture required.');
  const mysql = require('mysql2/promise'), jose = await import('jose'), codec = require('../lib/ssoProtocolV2'), core = await import('../lib/ops/attestation.js');
  const pool = mysql.createPool({ host: address.hostname, port: Number(address.port), user: decodeURIComponent(address.username), password: decodeURIComponent(address.password), database: address.pathname.slice(1), connectionLimit: 6 });
  const issuer = 'https://sso.example.invalid', client = 'fixture-video', operationId = crypto.randomUUID(), epoch = crypto.randomUUID(), ids = Array.from({ length: 101 }, () => crypto.randomUUID()).sort(), denied = ids[99];
@@ -26,6 +26,10 @@ test('VideoSite full-scope operator attestation never mutates role generations, 
   return proofs.verifyAccess(response, query, page);
  }
  try {
+  const [[selected]] = await pool.query('SELECT DATABASE() AS name');
+  assert.equal(selected.name, address.pathname.slice(1));
+  const [existing] = await pool.query('SHOW TABLES');
+  assert.equal(existing.length, 0, 'The attestation fixture must own a fresh schema.');
   await pool.query('CREATE TABLE users(user_id BINARY(16) PRIMARY KEY,role_id INT) ENGINE=InnoDB');
   await pool.query('CREATE TABLE sessions(session_id VARCHAR(128) PRIMARY KEY,user_id BINARY(16),sso_role_generation BIGINT NOT NULL DEFAULT 0) ENGINE=InnoDB');
   await pool.query('CREATE TABLE roles(role_id INT PRIMARY KEY,role_name VARCHAR(100),permission_level INT,is_system TINYINT(1)) ENGINE=InnoDB');

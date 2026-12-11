@@ -51,7 +51,7 @@ function fixture({ token = 'synthetic-token' } = {}) {
         name => { assert.ok(Object.hasOwn(dependencies, name), 'unexpected dependency ' + name); return dependencies[name]; }, module, module.exports);
     async function request(route, query) {
         const cookies = { ...jar }, changed = [], cleared = [], clearOptions = [];
-        const res = { locals: { user: current }, redirect(value) { this.location = value; return this; },
+        const res = { headers: {}, setHeader(name, value) { this.headers[name] = value; }, locals: { user: current }, redirect(value) { this.location = value; return this; },
             cookie(name, value, options) { jar[name] = value; changed.push([name, options]); },
             clearCookie(name, options) { delete jar[name]; cleared.push(name); clearOptions.push([name, options]); },
             status(code) { this.statusCode = code; return this; }, json(value) { this.body = value; return this; } };
@@ -59,6 +59,7 @@ function fixture({ token = 'synthetic-token' } = {}) {
         return { ...res, changed, cleared, clearOptions };
     }
     return {
+        denyFlowStarts() { flowDb.service.saveFlow = async () => null; },
         jar, stamps, deleted, setSignatureCheck(value) { signatureCheck = value; }, get exchanged() { return exchanged; }, get current() { return current; },
         get session() { return session; }, get claims() { return claims; }, get now() { return now; },
         setCurrent(value) { current = value; }, setSession(value) { session = value; }, setValid(value) { valid = value; },
@@ -74,6 +75,13 @@ function fixture({ token = 'synthetic-token' } = {}) {
         request,
     };
 }
+test('step-up admission denial preserves the earlier flow and its eventual valid callback', async () => {
+    const f = fixture(), first = await f.start(); const before = { ...f.jar };
+    f.denyFlowStarts(); const denied = (await f.start()).res;
+    assert.equal(denied.statusCode, 429); assert.equal(denied.headers['Retry-After'], '60');
+    assert.equal(denied.location, undefined); assert.equal(denied.changed.length, 0); assert.deepEqual(f.jar, before);
+    assert.equal(f.exchanged, 0); await f.callback(first); assert.equal(f.exchanged, 1); assert.equal(f.stamps.length, 1);
+});
 
 test('fresh step-up binds local session, original master SID and actual proof time', async () => {
     const f = fixture(), s = await f.start();

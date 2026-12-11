@@ -176,7 +176,7 @@ export default function SsoSettings() {
       if (!status && unresolvedRotation.current) showToast('Could not confirm rotation. Refresh key status before retrying.');
     };
     try {
-      const { ok, data } = await apiFetch('/api/sso/rotate-client-key', { method: 'POST', ...(operationId ? { body: JSON.stringify({ operationId }) } : {}) });
+      const { ok, data } = await apiFetch('/api/sso/rotate-client-key', { method: 'POST', ...(operationId ? { body: { operationId } } : {}) });
       keyReadGeneration.current++;
       if (ok && validKeyStatus(data)) {
         setConfig(c => ({ ...c, client_key: data }));setOrig(c => ({ ...c, client_key: data }));setKeyChecked(true);

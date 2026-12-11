@@ -6,6 +6,7 @@ import {tmpdir} from 'node:os';
 import {dirname,join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 const exec=promisify(execFile),context=process.env.VS_TEST_DOCKER_CONTEXT||'orbstack',suffix=randomUUID().replaceAll('-',''),database='vs_sso_test_'+suffix;
+const attestationDatabase='vs_sso_test_attestation_'+suffix;
 const names={db:'vs-role-db-'+suffix,redis:'vs-role-redis-'+suffix},created=[];
 const directory=await mkdtemp(join(tmpdir(),'vs-role-fixture-')),password=randomBytes(24).toString('hex');
 const docker=(...args)=>exec('docker',['--context',context,...args],{maxBuffer:512*1024});
@@ -18,8 +19,13 @@ try {
  let ready=false;
  for(let n=0;n<100;n++) {try {await docker('exec',names.db,'healthcheck.sh','--connect','--innodb_initialized');await docker('exec',names.redis,'redis-cli','ping');ready=true;break;}catch {await new Promise(resolve=>setTimeout(resolve,250));}}
  if(!ready)throw Error('Generated database fixture did not become ready.');
+ // The comparator uses production table names. Give it a distinct owned schema
+ // so node:test file ordering cannot contaminate the older shared role fixture.
+ await docker('exec',names.db,'/bin/sh','-c',
+  'set -eu; MYSQL_PWD="$MARIADB_ROOT_PASSWORD"; export MYSQL_PWD; exec mariadb --no-defaults --user=root --batch --execute="$1"',
+  'fixture-schema',`CREATE DATABASE \`${attestationDatabase}\`; GRANT ALL PRIVILEGES ON \`${attestationDatabase}\`.* TO 'role_fixture'@'%';`);
  const ports={};for(const [kind,port] of [['db','3306/tcp'],['redis','6379/tcp']]){const {stdout}=await docker('port',names[kind],port);const m=/^127\.0\.0\.1:(\d+)\s*$/.exec(stdout);if(!m)throw Error('Unexpected fixture binding.');ports[kind]=m[1];}
- const env={...process.env,FORCE_COLOR:'0',DOTENV_CONFIG_PATH:'/dev/null',VS_SSO_ISOLATED_TEST:'1',VS_TEST_DB_URI:`mysql://role_fixture:${password}@127.0.0.1:${ports.db}/${database}`,VS_TEST_REDIS_URI:`redis://127.0.0.1:${ports.redis}`};
+ const env={...process.env,FORCE_COLOR:'0',DOTENV_CONFIG_PATH:'/dev/null',VS_SSO_ISOLATED_TEST:'1',VS_TEST_DB_URI:`mysql://role_fixture:${password}@127.0.0.1:${ports.db}/${database}`,VS_ATTESTATION_DB_URI:`mysql://role_fixture:${password}@127.0.0.1:${ports.db}/${attestationDatabase}`,VS_TEST_REDIS_URI:`redis://127.0.0.1:${ports.redis}`};
  const result=await exec(process.execPath,['--test','--test-reporter=spec','--test-concurrency=1','scripts/sso-role-protocol.test.js','scripts/sso-role-http.test.js','scripts/sso-role-isolated.test.js','scripts/client-signing-keys.test.js','scripts/session-revocation.test.js','scripts/session-revocation-isolated.test.js','scripts/sso-v2-isolated.test.js','scripts/oidc-flow-isolated.test.js','scripts/authority-attestation-isolated.test.js'],{cwd:dirname(dirname(fileURLToPath(import.meta.url))),env,maxBuffer:8*1024*1024});
  process.stdout.write(result.stdout);process.stderr.write(result.stderr);
  if(!/^ℹ skipped 0\s*$/m.test(result.stdout))throw Error('Expected the complete suite with no skipped tests.');

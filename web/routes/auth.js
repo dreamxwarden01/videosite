@@ -72,10 +72,16 @@ function flowUnavailable(res) {
   return res.status(503).json({ error: 'Authentication temporarily unavailable', code: 'authentication_unavailable' });
 }
 async function pushFlow(req, res, flow) {
-  const opaque = await flowStore.saveFlow(flow);
+  const opaque = await flowStore.saveFlow(flow, getClientIp(req));
+  if (opaque === null) {
+    res.setHeader?.('Cache-Control', 'no-store'); res.setHeader?.('Retry-After', '60');
+    res.status(429).json({ error: 'Too many sign-in attempts. Try again in a minute.', code: 'login_rate_limited' });
+    return false;
+  }
   const names = flowCookieNames(req);
   if (names.length >= MAX_CONCURRENT_FLOWS) for (const name of names.slice(0, names.length - MAX_CONCURRENT_FLOWS + 1)) res.clearCookie(name, flowClearOpts());
   res.cookie(flowCookieName(flow.state), opaque, flowCookieOpts());
+  return true;
 }
 async function takeFlow(req, res, state) {
   if (!state || !FLOW_STATE_RE.test(state)) return null;
@@ -123,7 +129,7 @@ router.get('/auth/login', async (req, res) => {
   if (res.locals.user) return res.redirect(returnTo);
 
   const { verifier, challenge, state, nonce } = oidc.beginFlow();
-  try { await pushFlow(req, res, { verifier, state, nonce, returnTo }); } catch { return flowUnavailable(res); }
+  try { if (!await pushFlow(req, res, { verifier, state, nonce, returnTo })) return; } catch { return flowUnavailable(res); }
   res.redirect(oidc.authorizeUrl({ challenge, state, nonce }));
 });
 
@@ -161,9 +167,9 @@ router.get('/auth/stepup/start', async (req, res) => {
     return res.redirect(stepupReturn({ returnTo }, 'error'));
   }
   const { verifier, challenge, state, nonce } = oidc.beginFlow();
-  try { await pushFlow(req, res, { verifier, state, nonce, returnTo, purpose: 'stepup', required,
+  try { if (!await pushFlow(req, res, { verifier, state, nonce, returnTo, purpose: 'stepup', required,
     sessionId: current.session_id, subjectId: subjectId(session.user_id),
-    ssoSid: ssoSid(session.sso_sid), startedAt: Date.now() }); } catch { return flowUnavailable(res); }
+    ssoSid: ssoSid(session.sso_sid), startedAt: Date.now() })) return; } catch { return flowUnavailable(res); }
   const extra = { stepup: required.join(',') };
   res.redirect(oidc.authorizeUrl({ challenge, state, nonce, extra }));
 });

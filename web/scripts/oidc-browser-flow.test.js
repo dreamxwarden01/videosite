@@ -65,6 +65,7 @@ function fixture({ persistent = false, secure = true } = {}) {
     async function request(method, route, query = {}) {
         const changed = [], cleared = [];
         const res = {
+            headers: {}, setHeader(name, value) { this.headers[name] = value; },
             locals: { user: current }, redirect(value) { this.location = value; return this; },
             cookie(name, value, options) { changed.push({ name, value, options }); jar[name] = value; },
             clearCookie(name, options) { cleared.push({ name, options }); delete jar[name]; },
@@ -83,6 +84,14 @@ function fixture({ persistent = false, secure = true } = {}) {
         },
     };
 }
+test('login admission denial preserves existing flow cookies and never redirects or creates a session', async () => {
+    const f = fixture(); await f.begin(); const before = { ...f.jar };
+    f.flowDb.service.saveFlow = async () => null;
+    const result = await f.request('GET', '/auth/login');
+    assert.equal(result.statusCode, 429); assert.equal(result.headers['Retry-After'], '60');
+    assert.equal(result.headers['Cache-Control'], 'no-store'); assert.equal(result.location, undefined);
+    assert.equal(result.changed.length, 0); assert.deepEqual(f.jar, before); assert.equal(f.created.length, 0);
+});
 
 for (const persistent of [false, true]) {
     test(`large ID token remains on the server during ${persistent ? 'persistent' : 'transient'} login`, async () => {

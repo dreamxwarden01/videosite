@@ -1078,6 +1078,11 @@ router.put('/admin/settings', requireAuth, checkPermission('manageSite'), requir
             return res.status(422).json({ errors });
         }
 
+        // A required signing profile cannot move its own callback origin.
+        // Check the normalized proposed values before the first settings write.
+        const pinned = require('../../lib/oidc').pinnedConfigurationErrors(updates);
+        if (Object.keys(pinned).length) return res.status(422).json({ errors: pinned });
+
         // --- Persist ---
         for (const [key, value] of Object.entries(updates)) {
             await pool.execute(
