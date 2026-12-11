@@ -98,12 +98,20 @@ test('accepted background failures remain observable to shutdown', async () => {
 
 function serverFixture(options = {}) {
     const timers = clock(), backgroundTasks = createBackgroundTasks(timers);
-    const events = [], signals = {}, exits = [];
+    const events = [], signals = {}, exits = [], lifecycle = [];
+    const middleware = [];
+    let admissionStopped = false, admittedStartup = Promise.resolve();
     const request = options.request || { promise: Promise.resolve() };
     let listening;
-    let firstMiddleware, realServer;
-    const noOp = () => {};
-    const app = { disable: noOp, use(handler) { firstMiddleware ||= handler; }, get: noOp,
+    let realServer;
+    const noOp = (_req, _res, next) => next?.();
+    // Exercise the real unscoped admission -> shutdown -> PQ middleware order.
+    // Router/body-parser stubs simply continue; error handlers are not entered.
+    const admit = (req, res, next) => {
+        const run = index => index < middleware.length ? middleware[index](req, res, () => run(index + 1)) : next();
+        return run(0);
+    };
+    const app = { disable: noOp, use(handler) { if (typeof handler === 'function' && handler.length === 3) middleware.push(handler); }, get: noOp,
         listen(_port, callback) {
             listening = callback;
             if (options.handleRequest) {
@@ -111,7 +119,7 @@ function serverFixture(options = {}) {
                     res.set = headers => { for (const [key, value] of Object.entries(headers)) res.setHeader(key, value); };
                     res.status = code => { res.statusCode = code; return res; };
                     res.json = value => { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify(value)); };
-                    firstMiddleware(req, res, () => options.handleRequest(req, res));
+                    admit(req, res, () => options.handleRequest(req, res));
                 });
                 realServer.listen(0, '127.0.0.1', callback);
                 return realServer;
@@ -127,7 +135,17 @@ function serverFixture(options = {}) {
         morgan, compression: noOp, 'cookie-parser': noOp,
         './config/session': { cleanExpiredSessions: async () => {} },
         './lib/backgroundTasks': backgroundTasks,
-        './services/pqRuntime': { controller: { required: false, start: async () => {}, middleware: (_req, _res, next) => next(), close: async () => {}, forceClose() {} } },
+        './services/pqRuntime': { controller: { required: false, start: async () => {}, middleware: (_req, _res, next) => next(),
+            startRotations() { lifecycle.push('pq-start'); }, quiesceRotations() { lifecycle.push('pq-quiesce'); },
+            close: async () => { lifecycle.push('pq-close'); }, forceClose() {} } },
+        './lib/pqc/migrationAdmission.js': { createMigrationAdmission(service) {
+            assert.equal(service, 'videosite');
+            return { handle: () => false,
+                startBusiness(work) { admittedStartup = Promise.resolve().then(() => { if (!admissionStopped) return work(); }); return admittedStartup; },
+                stop() { admissionStopped = true; lifecycle.push('admission-stop'); },
+                settle: () => admittedStartup,
+            };
+        } },
         './lib/ssoProtocolPolicy': { BACKCHANNEL_PROTOCOL: 1 },
         './routes/publicJwks': { publicJwksRouter: noOp },
         './routes/fonts': { fontsRouter: noOp },
@@ -160,7 +178,7 @@ function serverFixture(options = {}) {
         console: { log: noOp, warn: noOp, error: (...args) => events.push(['error', ...args]) },
         process: { env: { DB_HOST: 'synthetic', DB_NAME: 'synthetic', REDIS_HOST: 'synthetic' },
             on(name, callback) { signals[name] = callback; }, exit(code) { exits.push(code); } } });
-    return { timers, backgroundTasks, events, exits, signals, listen: () => listening(), server: realServer, admit: firstMiddleware };
+    return { timers, backgroundTasks, events, exits, signals, listen: () => listening(), server: realServer, admit, lifecycle };
 }
 
 test('real server waits HTTP, active jobs and final flush before Redis/database close; repeated signal is inert', async () => {
@@ -178,6 +196,7 @@ test('real server waits HTTP, active jobs and final flush before Redis/database 
     assert.deepEqual(f.events.slice(-2), ['quit', 'db-close']); assert.deepEqual(f.exits, []);
     db.resolve(); await done;
     assert.deepEqual(f.exits, [0]); assert.equal(f.timers.scheduled.size, 0);
+    assert.deepEqual(f.lifecycle, ['pq-start', 'admission-stop', 'pq-quiesce', 'pq-close']);
 });
 
 test('shutdown during install-state resolution never starts Redis or pumps, and skips unconnected flush', async () => {
@@ -195,7 +214,10 @@ test('shutdown waits an in-flight Redis connect but never starts pumps afterward
     const done = f.signals.SIGTERM(); await turn();
     assert.equal(f.events.includes('quit'), false);
     connect.resolve(); await done;
-    assert.deepEqual(f.events, ['connect', 'http-close', 'flush', 'quit', 'db-close']);
+    // Startup was interrupted before business pumps or the flusher were admitted.
+    assert.deepEqual(f.events, ['connect', 'http-close', 'quit', 'db-close']);
+    assert.equal(f.events.includes('flusher-start'), false);
+    assert.equal(f.lifecycle.includes('pq-start'), false);
     assert.deepEqual(f.exits, [0]);
 });
 
