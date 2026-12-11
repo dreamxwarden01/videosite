@@ -11,8 +11,11 @@ const SUB = '00000000-0000-4000-8000-000000000001';
 const SID = '00000000-0000-4000-8000-000000000010';
 const OTHER_SID = '00000000-0000-4000-8000-000000000020';
 const TTL = 600000;
+const { flowFixture } = require('./fixtures/flow-store');
 function fixture({ token = 'synthetic-token' } = {}) {
+    const flowDb = flowFixture();
     let now = 1800000000000, sequence = 0, exchanged = 0;
+    const deleted = []; let signatureCheck = async () => true;
     const routes = new Map(), jar = { sid: 'local-original', oidc_idt: 'synthetic-hint' }, stamps = [];
     let current = { session_id: jar.sid, user_id: USER };
     let session = { session_id: jar.sid, user_id: USER, sso_sid: SID };
@@ -22,11 +25,13 @@ function fixture({ token = 'synthetic-token' } = {}) {
     const sessionDeps = {
         getSession: async () => { await sessionHook(); return session; }, isSessionValid: async () => valid,
         stampSessionStepup: async (...args) => { stamps.push(args); return stampResult; },
+        deleteSession: async id => { deleted.push(id); },
         createSession: async () => { throw new Error('stepup_must_not_create_session'); },
         deleteSessionsBySsoSid: async () => { throw new Error('stepup_must_not_rotate_session'); },
     };
     const dependencies = {
         express: { Router: () => ({ get: (name, handler) => routes.set(name, handler), post() {} }) },
+        '../services/oidcFlowStore': flowDb.service,
         '../lib/oidc': {
             beginFlow: () => ({ verifier: 'synthetic-verifier', challenge: 'synthetic-challenge', state: 'flowstate' + (++sequence), nonce: 'synthetic-nonce' }),
             authorizeUrl: ({ extra }) => { assert.equal(extra?.id_token_hint, undefined); return '/synthetic-authorize?stepup=' + (extra?.stepup || ''); },
@@ -34,6 +39,8 @@ function fixture({ token = 'synthetic-token' } = {}) {
             verifyIdToken: async (value, nonce) => { assert.equal(value, token); assert.equal(nonce, 'synthetic-nonce'); return claims; },
         },
         '../config/session': sessionDeps,
+        '../services/sessionSignature': { checkSessionSignature: value => signatureCheck(value) },
+        '../lib/sessionSignaturePolicy': require('../lib/sessionSignaturePolicy'),
         '../middleware/stepup': { STEPUP_METHODS: ['totp', 'passkey'], STEPUP_WINDOW_MS: TTL },
         '../middleware/auth': { SESSION_COOKIE: 'sid', getClientIp() {} },
         '../services/userService': { findOrCreateBySub: async () => { throw new Error('stepup_must_not_change_profile'); } },
@@ -46,12 +53,13 @@ function fixture({ token = 'synthetic-token' } = {}) {
         const cookies = { ...jar }, changed = [], cleared = [], clearOptions = [];
         const res = { locals: { user: current }, redirect(value) { this.location = value; return this; },
             cookie(name, value, options) { jar[name] = value; changed.push([name, options]); },
-            clearCookie(name, options) { delete jar[name]; cleared.push(name); clearOptions.push([name, options]); } };
+            clearCookie(name, options) { delete jar[name]; cleared.push(name); clearOptions.push([name, options]); },
+            status(code) { this.statusCode = code; return this; }, json(value) { this.body = value; return this; } };
         await routes.get(route)({ query, cookies, headers: { host: 'synthetic.invalid' } }, res);
         return { ...res, changed, cleared, clearOptions };
     }
     return {
-        jar, stamps, get exchanged() { return exchanged; }, get current() { return current; },
+        jar, stamps, deleted, setSignatureCheck(value) { signatureCheck = value; }, get exchanged() { return exchanged; }, get current() { return current; },
         get session() { return session; }, get claims() { return claims; }, get now() { return now; },
         setCurrent(value) { current = value; }, setSession(value) { session = value; }, setValid(value) { valid = value; },
         setStampResult(value) { stampResult = value; }, advance(ms) { now += ms; },
@@ -59,9 +67,9 @@ function fixture({ token = 'synthetic-token' } = {}) {
         async start(required = 'totp,passkey') {
             const res = await request('/auth/stepup/start', { returnTo: '/editor?draft=kept', required });
             const name = res.changed.find(([name]) => name.startsWith('oidc_flow_'))?.[0];
-            return { res, name, flow: name ? JSON.parse(jar[name]) : null };
+            return { res, name, flow: name ? structuredClone(flowDb.records.get(jar[name])) : null };
         },
-        rewriteFlow(started, patch) { Object.assign(started.flow, patch); jar[started.name] = JSON.stringify(started.flow); },
+        rewriteFlow(started, patch) { Object.assign(started.flow, patch); flowDb.records.set(jar[started.name], structuredClone(started.flow)); },
         callback(started) { return request('/auth/callback', { state: started.flow.state, code: 'synthetic-code' }); },
         request,
     };
@@ -98,7 +106,7 @@ for (const [name, change] of [
     ['same user local replacement', f => { f.jar.sid = 'local-replacement'; f.setCurrent({ ...f.current, session_id: f.jar.sid }); }],
     ['browser cookie replaced', f => { f.jar.sid = 'local-replacement'; }],
     ['logout', f => f.setCurrent(null)],
-    ['old in-flight flow has no binding', (f, s) => f.rewriteFlow(s, { sessionId: null })],
+    ['stored flow has no binding', (f, s) => f.rewriteFlow(s, { sessionId: null })],
     ['current user changed', f => f.setCurrent({ ...f.current, user_id: '00000000000040008000000000000002' })],
 ]) {
     test(name + ' never exchanges or stamps the old flow', async () => {
@@ -166,4 +174,15 @@ test('separate concurrent flows keep their cookies and draft destinations', asyn
 test('missing original SSO binding cannot start an unbound flow', async () => {
     const f = fixture(); f.session.sso_sid = null; const s = await f.start();
     assert.equal(s.flow, null); assert.match(s.res.location, /stepup=failed$/);
+});
+
+test('PQ-only policy during step-up sends the original legacy session through fresh login without relabeling it', async () => {
+    const f = fixture(), start = await f.start(); f.setSignatureCheck(async value => { assert.equal(value, undefined); return false; });
+    const result = await f.callback(start); assert.match(result.location, /^\/auth\/login\?returnTo=/);
+    assert.deepEqual(f.deleted, ['local-original']); assert.equal(f.stamps.length, 0); assert.equal(f.jar.sid, undefined);
+});
+test('uncertain session policy during step-up returns503 and preserves original session', async () => {
+    const f = fixture(), start = await f.start(); f.setSignatureCheck(async () => { throw require('../lib/sessionSignaturePolicy').unavailable(); });
+    const result = await f.callback(start); assert.equal(result.statusCode, 503); assert.equal(f.deleted.length, 0);
+    assert.equal(f.stamps.length, 0); assert.equal(f.jar.sid, 'local-original');
 });

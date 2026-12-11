@@ -68,6 +68,7 @@ test('Video v2 durable receipts and domain effects on real SQL/Redis', { skip: !
         await require('../db/ssoRoleMigration').migrateSsoRoles(pool);
         await require('../db/ssoAccountStatusMigration').migrateSsoAccountStatus(pool);
         await require('../db/ssoSessionMigration').migrateSsoSessions(pool);
+        await require('../db/sessionSignatureMigration').migrateSessionSignature(pool);
         await require('../db/ssoEventV2Migration').migrateSsoEventV2(pool);
         await require('../db/ssoEventV2Migration').migrateSsoEventV2(pool);
         await pool.execute("INSERT INTO roles VALUES(0,'Root',0,1),(2,'Member',10,1)");

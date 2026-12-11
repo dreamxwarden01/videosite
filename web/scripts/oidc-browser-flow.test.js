@@ -7,21 +7,26 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const roleProtocol = require('../lib/ssoRoleProtocol');
+const signaturePolicy = require('../lib/sessionSignaturePolicy');
+const { flowFixture } = require('./fixtures/flow-store');
 
 const SUB = '00000000-0000-4000-8000-000000000001';
 const SID = '00000000-0000-4000-8000-000000000002';
 const TOKEN = 'synthetic.' + 'x'.repeat(16000) + '.signature';
 function fixture({ persistent = false, secure = true } = {}) {
+    const flowDb = flowFixture();
     const routes = new Map(), deleted = [], created = [], logs = [], jar = { oidc_idt: TOKEN };
     const user = { user_id: SUB.replaceAll('-', ''), sso_avatar: null };
     const claims = { sub: SUB, sid: SID, sess_persistent: persistent, sess_exp: Math.floor(Date.now() / 1000) + 3600 };
     const authority = { role_id: 'member', session_generation: '7', blocked: false, effects_pending: false };
     let current = null, sequence = 0, verified = 0, verifyFailure = false;
+    let evidence = null, checkPolicy = async () => true, rotated = 0;
     const dependencies = {
         express: { Router: () => ({
             get: (route, handler) => routes.set('GET ' + route, handler),
             post: (route, handler) => routes.set('POST ' + route, handler),
         }) },
+        '../services/oidcFlowStore': flowDb.service,
         '../lib/oidc': {
             beginFlow: () => ({ verifier: 'synthetic-verifier', challenge: 'synthetic-challenge', state: 'flowstate' + (++sequence), nonce: 'synthetic-nonce' }),
             authorizeUrl: input => {
@@ -31,19 +36,21 @@ function fixture({ persistent = false, secure = true } = {}) {
             exchangeCode: async (code, verifier) => {
                 assert.equal(code, 'synthetic-code'); assert.equal(verifier, 'synthetic-verifier'); return { id_token: TOKEN };
             },
-            verifyIdToken: async (token, nonce) => {
+            verifyIdTokenWithEvidence: async (token, nonce) => {
                 assert.equal(token, TOKEN); assert.equal(nonce, 'synthetic-nonce'); verified++;
                 if (verifyFailure) throw Error('synthetic_invalid_signature');
-                return claims;
+                return { payload: claims, evidence };
             },
             endSessionUrl: (...args) => { assert.equal(args.length, 0); return 'https://issuer.example.invalid/logout?client_id=videosite'; },
         },
         '../config/session': {
             createSession: async (...args) => { created.push(args); return 'new-local-session'; },
             deleteSession: async sid => { deleted.push(sid); },
-            deleteSessionsBySsoSid: async sid => { assert.equal(sid, SID); },
+            deleteSessionsBySsoSid: async sid => { assert.equal(sid, SID); rotated++; },
             getSessionMaxDays: async () => 30,
         },
+        '../services/sessionSignature': { checkSessionSignature: value => checkPolicy(value) },
+        '../lib/sessionSignaturePolicy': signaturePolicy,
         '../middleware/stepup': {},
         '../middleware/auth': { SESSION_COOKIE: 'sid', getClientIp: () => '192.0.2.1' },
         '../services/userService': { findOrCreateBySub: async value => { assert.equal(value, claims); return user; } },
@@ -61,17 +68,18 @@ function fixture({ persistent = false, secure = true } = {}) {
             locals: { user: current }, redirect(value) { this.location = value; return this; },
             cookie(name, value, options) { changed.push({ name, value, options }); jar[name] = value; },
             clearCookie(name, options) { cleared.push({ name, options }); delete jar[name]; },
-            json(value) { this.body = value; return this; },
+            json(value) { this.body = value; return this; }, status(code) { this.statusCode = code; return this; },
         };
         await routes.get(method + ' ' + route)({ query, cookies: { ...jar }, headers: { host: 'video.example.invalid' } }, res);
         return { ...res, changed, cleared };
     }
-    return { jar, created, deleted, logs, get verified() { return verified; },
+    return { jar, created, deleted, logs, flowDb, get verified() { return verified; }, get rotated() { return rotated; },
+        setEvidence(value) { evidence = value; }, setPolicy(value) { checkPolicy = value; },
         setCurrent(value) { current = value; }, failVerification() { verifyFailure = true; }, request,
         async begin() {
             const response = await request('GET', '/auth/login', { returnTo: '/courses/12?tab=materials' });
             const cookie = response.changed.find(item => item.name.startsWith('oidc_flow_'));
-            return { response, cookie, flow: JSON.parse(cookie.value) };
+            return { response, cookie, flow: structuredClone(flowDb.records.get(cookie.value)) };
         },
     };
 }
@@ -121,4 +129,46 @@ test('failed token verification retires legacy cookie but never establishes a lo
     assert.match(response.location, /code=synthetic_invalid_signature$/);
     assert.equal(f.jar.oidc_idt, undefined); assert.equal(f.created.length, 0); assert.equal(response.changed.length, 0);
     assert.ok(!JSON.stringify([response.location, response.cleared, f.logs]).includes(TOKEN));
+});
+
+test('fresh callback stores only trusted verified provenance on a new local session', async () => {
+    const f = fixture(), proof = { algorithm: 'ML-DSA-65', kid: 'owned-pq', issuer: 'https://issuer.example.invalid', revision: '8', policy: 'required' };
+    f.setEvidence(proof); const start = await f.begin();
+    const result = await f.request('GET', '/auth/callback', { state: start.flow.state, code: 'synthetic-code' });
+    assert.equal(result.location, '/courses/12?tab=materials'); assert.equal(f.created[0][6], proof); assert.equal(f.rotated, 1);
+});
+test('unknown or incompatible policy preserves existing local sessions before any rotation', async () => {
+    for (const check of [async () => false, async () => { throw signaturePolicy.unavailable(); }]) {
+        const f = fixture(), start = await f.begin(); f.jar.sid = 'existing-local'; f.setPolicy(check);
+        const result = await f.request('GET', '/auth/callback', { state: start.flow.state, code: 'synthetic-code' });
+        assert.equal(result.statusCode, 503); assert.equal(f.rotated, 0); assert.equal(f.created.length, 0); assert.equal(f.jar.sid, 'existing-local');
+    }
+});
+
+test('opaque cookies contain no nonce or verifier and callbacks consume only the matching server flow', async () => {
+    const f = fixture(), start = await f.begin();
+    assert.match(start.cookie.value, /^[A-Za-z0-9_-]{43}$/);
+    assert.equal(start.cookie.value.includes(start.flow.nonce), false); assert.equal(start.cookie.value.includes(start.flow.verifier), false);
+    const wrong = await f.request('GET', '/auth/callback', { state: 'wrongstate123', code: 'synthetic-code' });
+    assert.match(wrong.location, /bad_state$/); assert.equal(wrong.cleared.length, 0); assert.equal(f.flowDb.records.size, 1);
+    const good = await f.request('GET', '/auth/callback', { state: start.flow.state, code: 'synthetic-code' });
+    assert.equal(good.location, '/courses/12?tab=materials'); assert.equal(f.created.length, 1); assert.equal(f.flowDb.records.size, 0);
+    const duplicate = await f.request('GET', '/auth/callback', { state: start.flow.state, code: 'synthetic-code' });
+    assert.match(duplicate.location, /bad_state$/); assert.equal(f.created.length, 1);
+});
+test('old or edited JSON flow cookies are never a source of verifier or nonce', async () => {
+    const f = fixture(), start = await f.begin(); f.jar[start.cookie.name] = JSON.stringify({ ...start.flow, nonce: 'attacker' });
+    const bad = await f.request('GET', '/auth/callback', { state: start.flow.state, code: 'synthetic-code' });
+    assert.match(bad.location, /bad_state$/); assert.equal(f.verified, 0); assert.equal(f.created.length, 0);
+    f.jar.oidc_flow = JSON.stringify(start.flow); delete f.jar[start.cookie.name];
+    const legacy = await f.request('GET', '/auth/callback', { state: start.flow.state, code: 'synthetic-code' });
+    assert.match(legacy.location, /bad_state$/); assert.equal(f.verified, 0);
+});
+test('flow storage failures return retryable503 without clearing or replacing an existing flow cookie', async () => {
+    const f = fixture(), start = await f.begin(); f.flowDb.failConsume();
+    const failed = await f.request('GET', '/auth/callback', { state: start.flow.state, code: 'synthetic-code' });
+    assert.equal(failed.statusCode, 503); assert.equal(failed.cleared.length, 0); assert.equal(f.created.length, 0);
+    assert.equal(f.jar[start.cookie.name], start.cookie.value); f.flowDb.failConsume(false);
+    f.flowDb.failSave(); const newFlow = await f.request('GET', '/auth/login'); assert.equal(newFlow.statusCode, 503); assert.equal(newFlow.changed.length, 0);
+    assert.equal(f.jar[start.cookie.name], start.cookie.value); assert.equal(JSON.stringify([failed,newFlow]).includes('synthetic-storage-detail'), false);
 });

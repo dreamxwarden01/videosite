@@ -8,7 +8,7 @@
 # assets.
 
 # ---------- Stage 1: build the React/Vite client ----------
-FROM node:26.14.0-bookworm-slim@sha256:c54438ba7af5c051f986abcbd084d07111a0c442343f3c27941806a4dddcb57c AS client-builder
+FROM node:26.15.0-bookworm-slim@sha256:4a5807762790d6e489c993634938788d597859e636be4c5219f4f3690119ba2f AS client-builder
 WORKDIR /build/client
 COPY client/package.json client/package-lock.json ./
 RUN npm ci
@@ -18,7 +18,7 @@ RUN npm run build
 
 
 # ---------- Stage 2: install production server deps ----------
-FROM node:26.14.0-bookworm-slim@sha256:c54438ba7af5c051f986abcbd084d07111a0c442343f3c27941806a4dddcb57c AS server-deps
+FROM node:26.15.0-bookworm-slim@sha256:4a5807762790d6e489c993634938788d597859e636be4c5219f4f3690119ba2f AS server-deps
 # argon2 ships glibc prebuilds, so this usually isn't exercised — but keep
 # python3+make+g++ available in case a transitive native dep falls back to
 # source. Lives in this stage only; the runtime image below doesn't inherit.
@@ -31,7 +31,11 @@ RUN npm ci --omit=dev
 
 
 # ---------- Stage 3: runtime ----------
-FROM node:26.14.0-bookworm-slim@sha256:c54438ba7af5c051f986abcbd084d07111a0c442343f3c27941806a4dddcb57c AS runtime
+FROM node:26.15.0-bookworm-slim@sha256:4a5807762790d6e489c993634938788d597859e636be4c5219f4f3690119ba2f AS runtime
+ARG PQC_BUILD_ID=""
+ENV PQC_BUILD_ID=${PQC_BUILD_ID}
+LABEL org.dreamsso.pq-reader="1" org.dreamsso.backchannel="2" org.opencontainers.image.revision="${PQC_BUILD_ID}"
+RUN test -x /usr/bin/flock && /usr/bin/flock --version
 WORKDIR /app
 ENV NODE_ENV=production
 ENV PORT=3000
@@ -60,4 +64,6 @@ COPY --from=client-builder /build/client/dist         ./client/dist
 USER node
 
 EXPOSE 3000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+  CMD node -e "fetch('http://127.0.0.1:'+(process.env.PORT||3000)+'/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
 CMD ["node", "server.js"]

@@ -1225,6 +1225,10 @@ async function runMigrations({ strict = false } = {}) {
                 id: '056_signed_sso_event_receipts',
                 up: async () => require('./ssoEventV2Migration').migrateSsoEventV2(pool),
             },
+            {
+                id: '057_session_signature_evidence',
+                up: async () => require('./sessionSignatureMigration').migrateSessionSignature(pool),
+            },
         ];
 
         for (const migration of migrations) {

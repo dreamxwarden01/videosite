@@ -17,7 +17,9 @@ function getClientIp(req) {
 
 // Load user from the cookie. Session resolution always checks SQL membership;
 // cached activity, user metadata and permissions cannot revive a deleted row.
-async function loadUser(req, res, next) {
+function createLoadUser({ signatureGate } = {}) {
+    if (!signatureGate || typeof signatureGate.check !== 'function') throw new Error('session_policy_unavailable');
+    return async function loadUser(req, res, next) {
     res.locals.user = null;
 
     const sessionId = req.cookies[SESSION_COOKIE];
@@ -26,6 +28,14 @@ async function loadUser(req, res, next) {
     try {
         const session = await getSession(sessionId);
         if (!session) {
+            res.clearCookie(SESSION_COOKIE);
+            return next();
+        }
+
+        if (!(await signatureGate.check(session.sso_signature_evidence))) {
+            // Local replacement only: preserve the SSO master session and its
+            // terminal fence so the normal SSO flow can establish a fresh SID.
+            await deleteSession(sessionId);
             res.clearCookie(SESSION_COOKIE);
             return next();
         }
@@ -88,6 +98,12 @@ async function loadUser(req, res, next) {
         }
         const { permissions, permission_level } = bundle;
 
+        // Permission/authority reads may have waited while policy changed.
+        if (!(await signatureGate.check(session.sso_signature_evidence))) {
+            await deleteSession(sessionId);
+            res.clearCookie(SESSION_COOKIE);
+            return next();
+        }
         res.locals.user = {
             user_id: session.user_id,
             username: userMeta.username,
@@ -109,11 +125,15 @@ async function loadUser(req, res, next) {
         }
     } catch (err) {
         console.error('Error loading user session:', err.message);
-        res.clearCookie(SESSION_COOKIE);
+        // An unknown policy or unavailable SQL/Redis is not a logout.
+        res.setHeader?.('Retry-After', '5');
+        return res.status(503).json({ error: 'Authentication temporarily unavailable', code: 'authentication_unavailable' });
     }
 
     next();
+    };
 }
+const loadUser = createLoadUser({ signatureGate: { check: value => require('../services/sessionSignature').checkSessionSignature(value) } });
 
 // Require authentication - redirect to login or return 401
 function requireAuth(req, res, next) {
@@ -128,4 +148,4 @@ function requireAuth(req, res, next) {
     next();
 }
 
-module.exports = { loadUser, requireAuth, SESSION_COOKIE, getClientIp };
+module.exports = { createLoadUser, loadUser, requireAuth, SESSION_COOKIE, getClientIp };

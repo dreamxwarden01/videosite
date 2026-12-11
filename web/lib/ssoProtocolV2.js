@@ -19,7 +19,8 @@ exports.readBoundedResponse = readBoundedResponse;
 exports.receiptTokenFromResponse = receiptTokenFromResponse;
 exports.accessTokenFromResponse = accessTokenFromResponse;
 // Shared v2 wire codec. Keep copies in the owned SSO and RPs in sync.
-// This compatibility profile uses EdDSA; PQ trust/activation is a separate gate.
+// Algorithms come from trusted peer policy, never negotiation with a token header.
+// A missing policy is invalid; legacy operation must be selected explicitly.
 const node_crypto_1 = require("node:crypto");
 const jose_1 = require("jose");
 exports.EVENT_V2_TYPE = 'events-v2+jwt', exports.RECEIPT_V2_TYPE = 'events-receipt+jwt';
@@ -40,6 +41,13 @@ class ProtocolV2Error extends Error {
 }
 exports.ProtocolV2Error = ProtocolV2Error;
 const bad = (code) => { throw new ProtocolV2Error(code); };
+function algorithms(value) {
+    const chosen = value;
+    if (!Array.isArray(chosen) || !chosen.length || chosen.length > 2 || new Set(chosen).size !== chosen.length
+        || chosen.some(alg => alg !== 'EdDSA' && alg !== 'ML-DSA-65'))
+        return bad('invalid_algorithm_policy');
+    return [...chosen];
+}
 function protocolVersion(value) { if (value === undefined || value === '1' || value === 1)
     return 1; if (value === '2' || value === 2)
     return 2; return bad('invalid_protocol_configuration'); }
@@ -115,7 +123,7 @@ function base(p, issuer, audience, ttl, now) {
 }
 async function verify(token, keys, ctx, typ, ttl, max) {
     tokenBounds(token, max);
-    const { payload, protectedHeader } = await (0, jose_1.jwtVerify)(token, keys, { algorithms: ['EdDSA'], typ, issuer: ctx.issuer, audience: ctx.audience,
+    const { payload, protectedHeader } = await (0, jose_1.jwtVerify)(token, keys, { algorithms: algorithms(ctx.algorithms), typ, issuer: ctx.issuer, audience: ctx.audience,
         requiredClaims: ['iss', 'aud', 'iat', 'exp', 'jti'], clockTolerance: 10, maxTokenAge: ttl + 10, currentDate: new Date(ctx.now ?? Date.now()) });
     if (typeof protectedHeader.kid !== 'string' || !/^[A-Za-z0-9_.:-]{1,200}$/.test(protectedHeader.kid))
         return bad('invalid_kid');
@@ -125,8 +133,8 @@ async function verify(token, keys, ctx, typ, ttl, max) {
 async function sign(payload, signer, audience, typ, ttl, max, now = Date.now()) {
     if (!signer.issuer || !audience || !signer.kid)
         return bad('invalid_signer');
-    const seconds = Math.floor(now / 1000);
-    const token = await new jose_1.SignJWT(payload).setProtectedHeader({ alg: 'EdDSA', typ, kid: signer.kid }).setIssuer(signer.issuer).setAudience(audience)
+    const seconds = Math.floor(now / 1000), algorithm = algorithms([signer.algorithm])[0];
+    const token = await new jose_1.SignJWT(payload).setProtectedHeader({ alg: algorithm, typ, kid: signer.kid }).setIssuer(signer.issuer).setAudience(audience)
         .setIssuedAt(seconds).setExpirationTime(seconds + ttl).setJti((0, node_crypto_1.randomUUID)()).sign(signer.key);
     tokenBounds(token, max);
     return token;

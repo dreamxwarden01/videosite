@@ -2,6 +2,7 @@ const crypto = require('crypto');
 const { getPool, idBuf } = require('./database');
 const sessionCache = require('../services/cache/sessionCache');
 const { transaction } = require('../services/ssoCatalogStore');
+const { evidence: signatureEvidence } = require('../lib/sessionSignaturePolicy');
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function canonicalSsoSid(value) {
@@ -34,7 +35,8 @@ async function getInactivityTtlSeconds() {
     return inactivityDays * 24 * 60 * 60;
 }
 
-async function createSession(userId, userAgent, ipAddress, ssoSid = null, ssoExpiresAt = null, roleGeneration = '0') {
+async function createSession(userId, userAgent, ipAddress, ssoSid = null, ssoExpiresAt = null, roleGeneration = '0', proof = null) {
+    const evidence = signatureEvidence(proof);
     const pool = getPool();
     const sessionId = generateSessionId();
     const now = new Date();
@@ -44,9 +46,9 @@ async function createSession(userId, userAgent, ipAddress, ssoSid = null, ssoExp
     // (from the id_token's sess_exp) — enforced in isSessionValid.
     if (ssoSid !== null) ssoSid = canonicalSsoSid(ssoSid);
     const insert = db => db.execute(
-        `INSERT INTO sessions (session_id, user_id, last_seen, last_sign_in, user_agent, ip_address, sso_sid, sso_expires_at,sso_role_generation)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [sessionId, idBuf(userId), now, now, userAgent || null, ipAddress || null, ssoSid, ssoExpiresAt, roleGeneration]
+        `INSERT INTO sessions (session_id, user_id, last_seen, last_sign_in, user_agent, ip_address, sso_sid, sso_expires_at,sso_role_generation,sso_signature_evidence)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [sessionId, idBuf(userId), now, now, userAgent || null, ipAddress || null, ssoSid, ssoExpiresAt, roleGeneration, evidence === null ? null : JSON.stringify(evidence)]
     );
     if (ssoSid) {
         await transaction(pool, async db => {
@@ -120,7 +122,7 @@ async function getSession(sessionId) {
     const pool = getPool();
     const [rows] = await pool.execute(
         `SELECT session_id, user_id, last_seen, last_sign_in, user_agent, ip_address, sso_expires_at, sso_sid,
-                CAST(sso_role_generation AS CHAR) AS sso_role_generation,
+                CAST(sso_role_generation AS CHAR) AS sso_role_generation, sso_signature_evidence,
                 EXISTS(SELECT 1 FROM sso_session_state state WHERE state.sso_sid=CONVERT(LOWER(sessions.sso_sid) USING ascii) COLLATE ascii_bin
                     AND (state.revoked=1 OR state.subject_id<>sessions.user_id)) AS sso_revoked
          FROM sessions WHERE session_id = ?`,
@@ -149,6 +151,7 @@ async function getSession(sessionId) {
         sso_expires_at: ssoExpMs,
         sso_sid: row.sso_sid || null,
         sso_role_generation: row.sso_role_generation,
+        sso_signature_evidence: signatureEvidence(row.sso_signature_evidence),
     };
     if (cacheMatches) return session;
 

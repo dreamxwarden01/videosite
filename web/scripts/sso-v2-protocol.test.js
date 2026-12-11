@@ -21,12 +21,13 @@ async function fixture(protocol = 2) {
     const oidc = load('lib/oidc.js', {
         crypto, fs: new Proxy({}, { get() { throw Error('unexpected_keyfile'); } }), path,
         jose: { ...jose, createRemoteJWKSet: () => ssoKeys },
+        './ssoCrypto': require('../lib/ssoCrypto'), './ssoSignaturePolicy': require('../lib/ssoSignaturePolicy'),
         '../services/cache/settingsCache': {}, '../services/s2sFetch': { s2sFetch: async (url, options) => { calls.push({ url, options }); return handler(url, options); } },
         '../services/clientSigningKeys': { ClientSigningKeyStore: class { async read() { return { state: { current: rpJwk } }; } }, ClientSigningKeyError: Error },
         '../config/database': { getPool: () => ({}) }, './ssoPublicJwks': require('../lib/ssoPublicJwks'),
         './ssoProtocolPolicy': { BACKCHANNEL_PROTOCOL: protocol }, './ssoProtocolV2': v2, './ssoRoleProtocol': require('../lib/ssoRoleProtocol'),
     }, { process: { env: { SSO_ISSUER: issuer, SSO_INTERNAL: issuer, OIDC_CLIENT_ID: client, DB_HOST: 'fixture', DB_NAME: 'fixture' } } });
-    return { jose, oidc, rpKeys, ssoKeys, calls, ssoSigner: { issuer, kid: 'sso-fixture', key: sso.privateKey },
+    return { jose, oidc, rpKeys, ssoKeys, calls, ssoSigner: { issuer, kid: 'sso-fixture', key: sso.privateKey, algorithm: 'EdDSA' },
         transport(next) { handler = next; } };
 }
 const event = () => ({ id: crypto.randomUUID(), type: 'roles.sync', payload: { catalog_epoch: crypto.randomUUID(), catalog_revision: '1', roles: [], default_role: null } });
@@ -34,8 +35,8 @@ const event = () => ({ id: crypto.randomUUID(), type: 'roles.sync', payload: { c
 test('shared public vectors verify in both event directions, access replies and ECMAScript canonical key order', async () => {
     const jose = await import('jose'), vectors = require('./fixtures/sso-protocol-v2.json');
     const ssoKeys = jose.createLocalJWKSet(vectors.ssoJwks), rpKeys = jose.createLocalJWKSet(vectors.rpJwks);
-    const ssoToRp = { issuer: vectors.issuer, audience: vectors.client, now: vectors.now };
-    const rpToSso = { issuer: vectors.client, audience: vectors.issuer, now: vectors.now };
+    const ssoToRp = { issuer: vectors.issuer, audience: vectors.client, now: vectors.now, algorithms: ['EdDSA'] };
+    const rpToSso = { issuer: vectors.client, audience: vectors.issuer, now: vectors.now, algorithms: ['EdDSA'] };
     assert.deepEqual((await v2.verifyEventsV2(vectors.eventToken, ssoKeys, ssoToRp)).events, vectors.events);
     assert.equal((await v2.verifyReceiptV2(vectors.receipt, vectors.eventToken, rpKeys, rpToSso)).result, 'completed');
     assert.deepEqual((await v2.verifyEventsV2(vectors.catalogToken, rpKeys, rpToSso)).events, vectors.catalog);
@@ -49,7 +50,7 @@ test('shared public vectors verify in both event directions, access replies and 
 test('actual Video v2 request/receipt adapters bind exact attempt and stable events; bare204 is never success', async () => {
     const f = await fixture(), events = [event()];
     const request = await f.oidc.signEventToken(events);
-    const binding = await v2.verifyEventsV2(request, f.rpKeys, { issuer: client, audience: issuer });
+    const binding = await v2.verifyEventsV2(request, f.rpKeys, { issuer: client, audience: issuer, algorithms: ['EdDSA'] });
     const receipt = await v2.signReceiptV2(binding, f.ssoSigner, 'completed');
     const response = () => Response.json({ receipt_token: receipt });
     assert.deepEqual(await f.oidc.verifyEventReceipt(response(), request), { result: 'completed' });
@@ -79,7 +80,7 @@ test('v2 access state is signed POST body and ignores attacker-supplied authorit
         assert.equal(url, issuer + v2.ACCESS_V2_PATH); assert.equal(options.method, 'POST');
         assert.equal(options.redirect, 'manual');
         assert.equal(options.headers.authorization, undefined); assert.equal(options.headers['content-type'], 'application/jwt');
-        const query = await v2.verifyAccessQueryV2(options.body, f.rpKeys, { issuer: client, audience: issuer + v2.ACCESS_V2_PATH });
+        const query = await v2.verifyAccessQueryV2(options.body, f.rpKeys, { issuer: client, audience: issuer + v2.ACCESS_V2_PATH, algorithms: ['EdDSA'] });
         const snapshot = { client_id: client, request_id: query.requestJti, checked_at: new Date().toISOString(), complete: true,
             authority: { epoch, revision: '17' }, subjects: [{ sub, account: { status: 'active' },
                 rp: { catalog_synced: true, role_id: 2, role_source: 'org', access: 'allowed' }, allowed: true }] };
@@ -115,10 +116,10 @@ test('receiver signs success only after effects finish, returns signed immutable
     };
     const first = call(); await reached; assert.equal(signCount, 0); release();
     const good = await first; assert.equal(good.statusCode, 200);
-    assert.equal((await v2.verifyReceiptV2(good.body.receipt_token, token, f.rpKeys, { issuer: client, audience: issuer })).result, 'completed');
+    assert.equal((await v2.verifyReceiptV2(good.body.receipt_token, token, f.rpKeys, { issuer: client, audience: issuer, algorithms: ['EdDSA'] })).result, 'completed');
     failure = Error('unknown_commit'); const transient = await call(); assert.equal(transient.statusCode, 503); assert.equal(signCount, 1);
     failure = new EventRejected('event_conflict'); const rejected = await call(); assert.equal(rejected.statusCode, 200);
-    const receipt = await v2.verifyReceiptV2(rejected.body.receipt_token, token, f.rpKeys, { issuer: client, audience: issuer });
+    const receipt = await v2.verifyReceiptV2(rejected.body.receipt_token, token, f.rpKeys, { issuer: client, audience: issuer, algorithms: ['EdDSA'] });
     assert.equal(receipt.result, 'rejected'); assert.equal(receipt.errorCode, 'event_conflict');
     failure = null;
     const late = Date.now() + 131000; t.mock.method(Date, 'now', () => late);
@@ -135,7 +136,7 @@ test('outbox and installer never settle v2 from unsigned status and retain signe
         assert.equal(options.redirect, 'manual');
         if (mode === 'unsigned') return new Response(null, { status: 204 });
         const token = options.body.get('event_token');
-        const request = await v2.verifyEventsV2(token, f.rpKeys, { issuer: client, audience: issuer });
+        const request = await v2.verifyEventsV2(token, f.rpKeys, { issuer: client, audience: issuer, algorithms: ['EdDSA'] });
         return Response.json({ receipt_token: await v2.signReceiptV2(request, f.ssoSigner, mode === 'success' ? 'completed' : 'rejected', mode === 'success' ? undefined : 'invalid_event') });
     };
     const sender = load('services/ssoEvents.js', {

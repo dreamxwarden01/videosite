@@ -75,7 +75,7 @@ test('VideoSite session SQL authority with real production typecast and Redis', 
     const protocol = load('lib/ssoRoleProtocol.js', { 'node:crypto': crypto });
     const catalog = load('services/ssoCatalogStore.js', { 'node:crypto': crypto, '../lib/ssoRoleProtocol': protocol, '../lib/sqlTransaction': require('../lib/sqlTransaction') });
     const reload = (clock = Date) => load('config/session.js', { crypto, './database': { getPool: () => fixturePool, idBuf: database.idBuf },
-        '../services/cache/sessionCache': cache, '../services/cache/settingsCache': settings, '../services/ssoCatalogStore': catalog }, { Date: clock });
+        '../services/cache/sessionCache': cache, '../services/cache/settingsCache': settings, '../services/ssoCatalogStore': catalog, '../lib/sessionSignaturePolicy': require('../lib/sessionSignaturePolicy') }, { Date: clock });
     const sessions = reload();
     const user = crypto.randomBytes(16).toString('hex'), ssoSid = crypto.randomUUID(), generation = '9007199254740993';
     const make = () => sessions.createSession(user, 'fixture', '127.0.0.1', ssoSid, new Date(Date.now() + 3600000), generation);
@@ -89,6 +89,33 @@ test('VideoSite session SQL authority with real production typecast and Redis', 
         created = true;
         const migration = load('db/ssoSessionMigration.js', {});
         await migration.migrateSsoSessions(fixturePool); await migration.migrateSsoSessions(fixturePool);
+        const signatureMigration = require('../db/sessionSignatureMigration');
+        await signatureMigration.migrateSessionSignature(fixturePool); await signatureMigration.migrateSessionSignature(fixturePool);
+        await t.test('nullable provenance survives native SQL/cache reload and cannot be upgraded by activity or step-up', async () => {
+            const legacy = await make(); assert.equal((await sessions.getSession(legacy)).sso_signature_evidence, null);
+            const proof = { algorithm: 'ML-DSA-65', kid: 'synthetic-pq', issuer: 'https://issuer.example.invalid', revision: '1', policy: 'required' };
+            const id = await sessions.createSession(user, 'fixture', '127.0.0.1', ssoSid, new Date(Date.now() + 3600000), generation, proof);
+            assert.deepEqual((await reload().getSession(id)).sso_signature_evidence, proof);
+            await redis.hset('session:user:' + legacy, 'sso_signature_evidence', JSON.stringify(proof));
+            assert.equal((await reload().getSession(legacy)).sso_signature_evidence, null);
+            await sessions.updateSessionActivity(id, '192.0.2.1', 'updated');
+            assert.equal(await sessions.stampSessionStepup(id, 'passkey', { userId: user, ssoSid, authenticatedAt: new Date(), expiresAt: Date.now() + 60000 }), true);
+            assert.deepEqual((await reload().getSession(id)).sso_signature_evidence, proof);
+            await fixturePool.execute('UPDATE sessions SET sso_signature_evidence=? WHERE session_id=?', [JSON.stringify({ wrong: true }), id]);
+            await assert.rejects(reload().getSession(id), /session_policy_unavailable/);
+        });
+        await t.test('PQ-only local replacement preserves the master SID fence and permits a fresh PQ session', async () => {
+            const master = crypto.randomUUID(), proof = { algorithm: 'ML-DSA-65', kid: 'synthetic-pq', issuer: 'https://issuer.example.invalid', revision: '1', policy: 'required' };
+            const gate = require('../lib/sessionSignaturePolicy').createSessionSignatureGate({ sessionPolicy: async () => ({ issuer: proof.issuer, algorithms: ['ML-DSA-65'], revokedKids: [], assertCurrent() {} }) });
+            const old = await sessions.createSession(user, null, null, master, new Date(Date.now() + 3600000), generation);
+            assert.equal(await gate.check((await sessions.getSession(old)).sso_signature_evidence), false);
+            await sessions.deleteSession(old);
+            const [[state]] = await pool.execute(`SELECT revoked FROM ${stateTable} WHERE sso_sid=?`, [master]);
+            assert.equal(state.revoked, 0);
+            const replacement = await sessions.createSession(user, null, null, master, new Date(Date.now() + 3600000), generation, proof);
+            assert.notEqual(old, replacement); assert.equal(await sessions.getSession(old), null);
+            assert.equal(await gate.check((await reload().getSession(replacement)).sso_signature_evidence), true);
+        });
         await t.test('warm cache preserves SQL typecast identity, bigint generation and SQL expiry', async () => {
             const id = await make(), session = await sessions.getSession(id);
             assert.equal(typeof session.user_id, 'string'); assert.equal(session.user_id, user);

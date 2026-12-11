@@ -22,3 +22,13 @@ client/dist
 # Stray markdown drafts at the web/ root (none today, defensive). README and
 # audit docs live at the repo root and aren't in this build context anyway.
 *.md
+
+# Independent PQ private state never belongs in a build context.
+**/purpose.bin
+**/rotation.bin
+**/provision-prepared.bin
+**/.pq-state-*.tmp
+**/.local
+**/.git
+**/node_modules
+**/__pycache__

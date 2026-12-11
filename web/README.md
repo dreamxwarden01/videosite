@@ -74,6 +74,29 @@ or falls back to the app database. Retry preserves the event ID, payload and
 history and refuses a changed state/reason or obsolete catalog. It does not
 change protocol policy, bypass signature checks or clear receiver receipts.
 
+### Session signature provenance
+
+Migration `057_session_signature_evidence` adds nullable SQL evidence for the
+verified ID token that created each local session. Existing rows stay NULL
+(legacy). Redis activity, access-token renewal and step-up do not change it.
+The normal callback stores only verified signature provenance and creates a new
+local SID; it never upgrades the authentication label on an existing session.
+
+The session gate requires an explicit trusted provider with issuer, accepted
+algorithms, explicitly revoked key IDs, and a current-policy check. The named
+legacy composition remains Ed-only until the trusted runtime is installed once,
+before serving requests. Under a PQ-only policy, a legacy/Ed session or an
+explicitly revoked signing key requires ordinary SSO sign-in again. This removes
+only the local session; it does not revoke the SSO master SID, erase users or
+reset role authority. A normal retired/unpublished PQ key does not revoke an
+existing session. Unknown policy, malformed non-null evidence or unavailable
+session storage returns retryable 503 and preserves the existing cookie.
+
+The additive SQL column alone is not a PQ activation. After enforcing the new
+session policy, rollback must retain policy-aware code; an older application
+would ignore provenance. The immutable baseline SQL snapshot is unchanged;
+fresh installs apply migration 057 through the ordinary migration runner.
+
 ## R2 deletion and read-only inventory
 
 Course removal commits its storage cleanup plan and the course cascade in one
@@ -175,3 +198,59 @@ data are git-ignored and must never be committed. Three crypto keys carried from
 deployment — `SETTINGS_SECRET_ENCRYPTION_KEY`, `MFA_ENCRYPTION_KEY`, `SESSION_SECRET` — have **no
 rotation path yet**; don't regenerate them (they sign existing sessions and decrypt sealed settings /
 MFA at rest).
+
+### Required PQ runtime profile
+
+The runtime uses the operator-installed public trust map at
+`/pq-trust/anchors.json` and service-owned private state under `/private-pq`.
+`PQC_TRUST_FILE` and `PQC_STATE_DIRECTORY` can select explicit absolute paths;
+`PQC_REQUIRED=1` also requires the profile. Presence of either default trust or
+private-store file selects the required profile. Missing, inaccessible or corrupt
+required state never falls back to legacy keys or reopens installation.
+
+This profile requires `SSO_BACKCHANNEL_PROTOCOL=2`, a valid existing
+`SETTINGS_SECRET_ENCRYPTION_KEY`, and a baked `PQC_BUILD_ID`. The startup identity
+uses `OIDC_CLIENT_ID`, `SSO_ISSUER` and the HTTPS `OIDC_REDIRECT_URI` ending in
+`/auth/callback`; the later SQL-loaded identity/origin must match. Startup does
+not generate keys or contact another service. Legacy installations without PQ
+configuration retain their explicitly selected legacy behavior.
+
+The deployment supplies a root-owned, current-boot time-readiness record at
+`/pq-host-time/ready.json`. Coordinated activation also supplies the root-owned
+admission record at `/pq-migration/admission.json` and its
+`PQC_MIGRATION_OPERATION`. While held, business requests and background domain
+work stay paused; local health and the required machine protocol remain available.
+Missing or invalid required admission/time records do not authorize startup or
+release.
+
+While held, `/healthz` reports local trust initialization independently of peer
+availability and business startup. After release, it stays unavailable until
+deferred startup finishes; it does not certify that every business request can
+succeed. The canonical `/pq-directory/v1/challenge`, `/readiness` and `/jwks`
+handlers run before body parsers, installation and browser authentication. The
+new JWKS contains only active/retiring ML65 public keys; the old JWKS remains the
+separate Ed compatibility endpoint. Directory traffic uses the existing mTLS
+transport. Graceful shutdown closes directory clients and drains private-state
+writers within the existing application stop budget.
+
+The existing administrator key controls show the current PQ key and its actual
+rotation phase. Rotation uses a stable operation UUID so an uncertain result can
+be retried without starting another operation. Legacy key initialization remains
+unavailable while PQ-managed. A declared legacy signing selection can still use
+the old key; no missing PQ state or verification failure can make that selection.
+
+
+### Browser login flow storage
+
+Login and step-up cookies contain only an opaque random identifier. Nonce, PKCE
+verifier, state, return destination and step-up identity bindings are stored in
+Redis for ten minutes. State and cookie identifier must match before one atomic
+consume; a wrong state leaves the flow intact. An internal consume-attempt receipt
+handles a retried Redis command without allowing a second HTTP callback to reuse
+the flow or extending its expiry.
+
+Storage failures return retryable 503 and preserve existing flow cookies. Old
+unsigned JSON flow cookies are not accepted after upgrade; unfinished logins
+from the previous build must restart. Successful login still creates a fresh
+local session, and step-up retains its original user/local-session/master-session
+binding.

@@ -7,6 +7,9 @@
 const express = require('express');
 const router = express.Router();
 const oidc = require('../lib/oidc');
+const flowStore = require('../services/oidcFlowStore');
+const { checkSessionSignature } = require('../services/sessionSignature');
+const { unavailable: sessionPolicyUnavailable } = require('../lib/sessionSignaturePolicy');
 const { createSession, deleteSession, deleteSessionsBySsoSid, getSessionMaxDays, getSession, isSessionValid, stampSessionStepup } = require('../config/session');
 const { STEPUP_METHODS, STEPUP_PRECHECK_BUFFER_MS, STEPUP_WINDOW_MS, stepupState, scenarioPolicy, stepupMethodsForLevel, windowSecondsFor } = require('../middleware/stepup');
 const { SESSION_COOKIE, getClientIp } = require('../middleware/auth');
@@ -28,22 +31,8 @@ function clearLegacyIdToken(req, res) {
   }
 }
 
-// One cookie PER in-flight authorization flow, named by its state.
-//
-// The flow used to live in a single cookie, which made it a one-slot store: two
-// overlapping /auth/login requests each wrote it, the last write won, and the
-// browser then reached the SSO holding one state while carrying another — so
-// the callback failed `req.query.state !== flow.state` and the user got
-// bad_state. Overlap is routine: a cold browser restoring tabs hits it, and so
-// does Safari's address-bar top-hit preloading, which loads the URL once
-// speculatively and again when you press Enter.
-//
-// A list inside one cookie does NOT fix this. Writing a list is a
-// read-modify-write, and two requests in flight at once both read the same
-// (empty) cookie the browser attached to their own request, then each write
-// back a list containing only their own flow — last Set-Cookie still wins.
-// Giving every flow its own cookie NAME removes the shared slot entirely:
-// concurrent responses set different cookies and the browser keeps them all.
+// Separate opaque cookies preserve concurrent browser flows. All nonce, PKCE
+// and identity binding fields live only in server-side TTL records.
 const FLOW_COOKIE_PREFIX = 'oidc_flow_';
 const MAX_CONCURRENT_FLOWS = 5;
 const FLOW_TTL_MS = 10 * 60 * 1000;
@@ -77,55 +66,35 @@ function flowCookieNames(req) {
   return Object.keys(req.cookies || {}).filter((n) => n.startsWith(FLOW_COOKIE_PREFIX));
 }
 
-// Record a newly started flow under its own name. Each cookie carries its own
-// maxAge from the moment it is written, so an abandoned flow expires on its own
-// schedule rather than having its deadline slid forward by unrelated traffic.
-function pushFlow(req, res, flow) {
-  const names = flowCookieNames(req);
-  // Best-effort hygiene only — correctness never depends on this. Abandoned
-  // flows expire by themselves; this just stops a pathological client from
-  // accumulating cookies until the request header gets too large to send.
-  if (names.length >= MAX_CONCURRENT_FLOWS) {
-    for (const n of names.slice(0, names.length - MAX_CONCURRENT_FLOWS + 1)) res.clearCookie(n);
-  }
-  res.cookie(flowCookieName(flow.state), JSON.stringify(flow), flowCookieOpts());
+function flowClearOpts() { return { httpOnly: true, secure: cookieSecure, sameSite: 'lax', path: '/' }; }
+function flowUnavailable(res) {
+  res.setHeader?.('Cache-Control', 'no-store'); res.setHeader?.('Retry-After', '5');
+  return res.status(503).json({ error: 'Authentication temporarily unavailable', code: 'authentication_unavailable' });
 }
-
-// Claim the flow this callback belongs to and drop only that one; every other
-// flow the browser still has open stays valid. The old code cleared the single
-// cookie before it had even validated, so the first callback to land killed
-// every other flow in flight.
-function takeFlow(req, res, state) {
-  if (state && FLOW_STATE_RE.test(state)) {
-    const name = flowCookieName(state);
-    const raw = req.cookies && req.cookies[name];
-    if (raw) {
-      res.clearCookie(name);
-      try { return JSON.parse(raw); } catch { return null; }
-    }
-  }
-  // A flow started before this change shipped still has the old single-object
-  // cookie, so it completes rather than failing across the deploy.
-  const legacy = req.cookies && req.cookies[FLOW_COOKIE];
-  if (legacy) {
-    res.clearCookie(FLOW_COOKIE);
-    try {
-      const f = JSON.parse(legacy);
-      return f && typeof f === 'object' && f.state === state ? f : null;
-    } catch { return null; }
-  }
-  return null;
+async function pushFlow(req, res, flow) {
+  const opaque = await flowStore.saveFlow(flow);
+  const names = flowCookieNames(req);
+  if (names.length >= MAX_CONCURRENT_FLOWS) for (const name of names.slice(0, names.length - MAX_CONCURRENT_FLOWS + 1)) res.clearCookie(name, flowClearOpts());
+  res.cookie(flowCookieName(flow.state), opaque, flowCookieOpts());
+}
+async function takeFlow(req, res, state) {
+  if (!state || !FLOW_STATE_RE.test(state)) return null;
+  const name = flowCookieName(state), opaque = req.cookies && req.cookies[name];
+  const flow = await flowStore.consumeFlow(opaque, state);
+  // Wrong state, unavailable storage and unknown records never clear another
+  // valid opaque cookie. Unsigned pre-upgrade JSON is deliberately not read.
+  if (flow) res.clearCookie(name, flowClearOpts());
+  return flow;
 }
 
 function sanitizeReturnTo(rt) {
   if (!rt || typeof rt !== 'string') return '/';
-  // The flow cookie carries this verbatim; a 4 KB deep link would push the
-  // cookie past the browser limit and silently lose the whole flow.
+  // Keep stored flow metadata and eventual redirects bounded.
   if (rt.length > 512) return '/';
   // Reject protocol-relative ('//'), absolute ('://'), and the backslash variant
   // ('/\\evil.com' — browsers treat '\' as '/', so it resolves off-origin and
   // encodeUrl leaves '\' unescaped in the Location header).
-  if (!rt.startsWith('/') || rt.startsWith('//') || rt.includes('://') || rt.includes('\\')) return '/';
+  if (!rt.startsWith('/') || rt.startsWith('//') || rt.includes('://') || /[\\\x00-\x1f\x7f]/.test(rt)) return '/';
   return rt;
 }
 
@@ -147,20 +116,20 @@ function renderAuthErrorPage(code, detail) {
 }
 
 // GET /auth/login -> bounce to the SSO.
-router.get('/auth/login', (req, res) => {
+router.get('/auth/login', async (req, res) => {
   clearLegacyIdToken(req, res);
   const returnTo = sanitizeReturnTo(req.query.returnTo);
   // Already signed in (loadUser ran): no need to round-trip the SSO.
   if (res.locals.user) return res.redirect(returnTo);
 
   const { verifier, challenge, state, nonce } = oidc.beginFlow();
-  pushFlow(req, res, { verifier, state, nonce, returnTo });
+  try { await pushFlow(req, res, { verifier, state, nonce, returnTo }); } catch { return flowUnavailable(res); }
   res.redirect(oidc.authorizeUrl({ challenge, state, nonce }));
 });
 
 // GET /auth/stepup/start -> begin the SSO step-up ceremony. Unlike /auth/login this
 // forces the SSO round-trip even though the user is signed in, and passes the app's
-// accepted method set. The flow cookie carries purpose+required
+// accepted method set. The server-side flow carries purpose+required
 // so the shared /auth/callback records and enforces it. The client saved its draft
 // (sessionStorage) before navigating here.
 router.get('/auth/stepup/start', async (req, res) => {
@@ -174,7 +143,7 @@ router.get('/auth/stepup/start', async (req, res) => {
   // it to strong factors — the gate re-checks against the server policy on resubmit,
   // so this only chooses which factor the SSO prompts for.
   const reqParam = typeof req.query.required === 'string' ? req.query.required : '';
-  const whitelisted = reqParam.split(',').map((s) => s.trim()).filter((m) => m === 'totp' || m === 'passkey');
+  const whitelisted = [...new Set(reqParam.split(',').map((s) => s.trim()).filter((m) => m === 'totp' || m === 'passkey'))];
   const required = whitelisted.length ? whitelisted : STEPUP_METHODS;
   // Capture the original SQL-backed local/SSO session, rather than relying on an
   // id_token hint (which is only a hint). A later login by the same user must not
@@ -192,9 +161,9 @@ router.get('/auth/stepup/start', async (req, res) => {
     return res.redirect(stepupReturn({ returnTo }, 'error'));
   }
   const { verifier, challenge, state, nonce } = oidc.beginFlow();
-  pushFlow(req, res, { verifier, state, nonce, returnTo, purpose: 'stepup', required,
+  try { await pushFlow(req, res, { verifier, state, nonce, returnTo, purpose: 'stepup', required,
     sessionId: current.session_id, subjectId: subjectId(session.user_id),
-    ssoSid: ssoSid(session.sso_sid), startedAt: Date.now() });
+    ssoSid: ssoSid(session.sso_sid), startedAt: Date.now() }); } catch { return flowUnavailable(res); }
   const extra = { stepup: required.join(',') };
   res.redirect(oidc.authorizeUrl({ challenge, state, nonce, extra }));
 });
@@ -271,6 +240,12 @@ async function handleStepupCallback(req, res, flow) {
       return res.redirect(stepupReturn(flow, 'account'));
     }
 
+    if (!(await checkSessionSignature(session.sso_signature_evidence))) {
+      await deleteSession(flow.sessionId);
+      res.clearCookie(SESSION_COOKIE);
+      return res.redirect('/auth/login?returnTo=' + encodeURIComponent(sanitizeReturnTo(flow.returnTo)));
+    }
+
     // Freshness guard: ONLY the SSO's fresh-challenge step-up fork stamps this acr.
     // A silently-reused login code echoes the original login's acr/amr, so requiring
     // this acr stops a stale strong-factor session from satisfying a step-up without
@@ -299,7 +274,11 @@ async function handleStepupCallback(req, res, flow) {
     });
     return res.redirect(stepupReturn(flow, stamped ? 'done' : 'failed'));
   } catch (err) {
-    console.error('step-up callback failed:', err.message, err.detail || '');
+    if (err.code === 'session_policy_unavailable') {
+      res.setHeader?.('Retry-After', '5');
+      return res.status(503).json({ error: 'Authentication temporarily unavailable', code: 'authentication_unavailable' });
+    }
+    console.error('step-up callback failed:', err.message);
     return res.redirect(stepupReturn(flow, 'error'));
   }
 }
@@ -310,7 +289,8 @@ router.get('/auth/callback', async (req, res) => {
   const returnedState = typeof req.query.state === 'string' ? req.query.state : '';
   const pendingCount = flowCookieNames(req).length;
   // Claim only the flow this callback belongs to; any others stay valid.
-  const flow = takeFlow(req, res, returnedState) || {};
+  let flow;
+  try { flow = await takeFlow(req, res, returnedState) || {}; } catch { return flowUnavailable(res); }
   const isStepup = flow.purpose === 'stepup';
 
   if (req.query.error) {
@@ -349,7 +329,8 @@ router.get('/auth/callback', async (req, res) => {
 
   try {
     const tok = await oidc.exchangeCode(String(req.query.code), flow.verifier);
-    const claims = await oidc.verifyIdToken(tok.id_token, flow.nonce);
+    const { payload: claims, evidence } = await oidc.verifyIdTokenWithEvidence(tok.id_token, flow.nonce);
+    if (!(await checkSessionSignature(evidence))) throw sessionPolicyUnavailable();
 
     const user = await findOrCreateBySub(claims);
 
@@ -382,6 +363,7 @@ router.get('/auth/callback', async (req, res) => {
 
     // Rotate: one app session per SSO session — drop the browser's prior videosite
     // session for this SSO session (e.g. after a silent re-auth on browser reopen).
+    if (!(await checkSessionSignature(evidence))) throw sessionPolicyUnavailable();
     const ssoSid = typeof claims.sid === 'string' ? claims.sid : null;
     if (ssoSid) await deleteSessionsBySsoSid(ssoSid);
 
@@ -392,12 +374,16 @@ router.get('/auth/callback', async (req, res) => {
     const ssoExpMs = typeof claims.sess_exp === 'number' ? claims.sess_exp * 1000 : null;
     const sessionId = await createSession(
       user.user_id, req.headers['user-agent'] || null, getClientIp(req), ssoSid,
-      ssoExpMs ? new Date(ssoExpMs) : null, authority.session_generation,
+      ssoExpMs ? new Date(ssoExpMs) : null, authority.session_generation, evidence,
     );
     const currentAuthority = await authorityService.read(claims.sub);
     if (!currentAuthority || !require('../lib/ssoRoleProtocol').sessionPermitted(currentAuthority, authority.session_generation)) {
       await deleteSession(sessionId);
       return res.redirect('/auth/error?code=role_out_of_sync');
+    }
+    if (!(await checkSessionSignature(evidence))) {
+      await deleteSession(sessionId);
+      throw sessionPolicyUnavailable();
     }
     const baseCookie = { httpOnly: true, secure: cookieSecure, sameSite: 'lax' };
     let cookieOpts = baseCookie;
@@ -410,10 +396,14 @@ router.get('/auth/callback', async (req, res) => {
 
     return res.redirect(sanitizeReturnTo(flow.returnTo));
   } catch (err) {
+    if (err.code === 'session_policy_unavailable') {
+      res.setHeader?.('Retry-After', '5');
+      return res.status(503).json({ error: 'Authentication temporarily unavailable', code: 'authentication_unavailable' });
+    }
     const detail = err.message === 'token_endpoint_error'
       ? (err.detail && err.detail.error) || 'token_exchange_failed'
       : err.message;
-    console.error('OIDC callback failed:', err.message, err.detail || '');
+    console.error('OIDC callback failed:', err.message);
     return res.redirect('/auth/error?code=' + encodeURIComponent(detail || 'callback_failed'));
   }
 });

@@ -13,12 +13,13 @@ test('VideoSite private-key assertions bind exact POST operations and preserve l
     }
     const transport={s2sFetch:async(url,init)=>{requests.push({url,init});return Response.json({id_token:'fixture',access_token:'fixture',expires_in:900});}};
     const oidc=load('lib/oidc.js',{crypto,fs:new Proxy({}, {get(){throw Error('unexpected_file_access');}}),path,jose,
+        './ssoCrypto': require('../lib/ssoCrypto'), './ssoSignaturePolicy': require('../lib/ssoSignaturePolicy'),
         '../services/cache/settingsCache':{getSetting:async()=>null},'../services/s2sFetch':transport,
         '../services/clientSigningKeys':{ClientSigningKeyStore:class{async read(){return{state:{current:jwk},at:Date.now()};}},ClientSigningKeyError:Error},
         '../config/database':{getPool:()=>({})}},
         {DB_HOST:'fixture',DB_NAME:'fixture',SSO_ISSUER:issuer,SSO_INTERNAL:'https://private-sso.example.invalid',OIDC_CLIENT_ID:client,OIDC_REDIRECT_URI:'https://video.example.invalid/auth/callback'});
     async function verify(token,route){const{payload,protectedHeader}=await jose.jwtVerify(token,publicKey,{issuer:client,audience:issuer,algorithms:['EdDSA']});
-        assert.equal(payload.sub,client);assert.equal(payload.aud,issuer);assert.equal(payload.method,'POST');assert.equal(payload.path,route);assert.equal(protectedHeader.kid,jwk.kid);
+        assert.equal(payload.sub,client);assert.equal(payload.aud,issuer);assert.equal(payload.method,'POST');assert.equal(payload.path,route);assert.equal(protectedHeader.kid,jwk.kid);assert.equal(protectedHeader.typ,'client-assertion+jwt');
         assert.equal(payload.exp-payload.iat,60);assert.match(payload.jti,/^[a-f0-9-]{36}$/);return payload.jti;}
     await oidc.exchangeCode('fixture-code','fixture-verifier');await verify(requests.pop().init.body.get('client_assertion'),'/token');
     await oidc.fetchInternalAvatar('fixture.webp');await verify(JSON.parse(requests.pop().init.body).client_assertion,'/internal/avatar');

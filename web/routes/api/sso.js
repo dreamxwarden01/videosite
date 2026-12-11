@@ -64,7 +64,7 @@ router.get('/sso/client-key', async (_req, res) => {
 
 // Publish first; the current signer remains active during cache propagation.
 router.post('/sso/rotate-client-key', async (req, res) => {
-  try { const result=await oidc.rotateClientKey();res.status(result.state==='pending'?202:200).json(result); }
+  try { const result=await oidc.rotateClientKey(req.body?.operationId);res.status(result.state==='pending'?202:200).json(result); }
   catch { res.status(503).json({ error: 'client_key_unavailable' }); }
 });
 

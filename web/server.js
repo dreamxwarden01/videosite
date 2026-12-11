@@ -8,8 +8,12 @@ const compression = require('compression');
 const cookieParser = require('cookie-parser');
 const { cleanExpiredSessions } = require('./config/session');
 const backgroundTasks = require('./lib/backgroundTasks');
+const pqBootstrap = require('./services/pqRuntime').controller;
+const migrationAdmission = require('./lib/pqc/migrationAdmission.js').createMigrationAdmission('videosite');
+let businessStarted = false;
 
 const app = express();
+app.use((req, res, next) => { if (!migrationAdmission.handle(req, res)) next(); });
 let shuttingDown = false;
 let startupFailed = false;
 
@@ -19,6 +23,9 @@ app.use((_req, res, next) => {
     res.set({ Connection: 'close', 'Cache-Control': 'no-store' });
     return res.status(503).json({ error: 'service_stopping' });
 });
+
+// PQ directory and local health stay ahead of setup, parsers and session work.
+app.use((req, res, next) => pqBootstrap.middleware(req, res, next));
 
 function safeError(error) {
     const codes = ['ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'EHOSTUNREACH', 'ENETUNREACH',
@@ -299,16 +306,20 @@ const PORT = parseInt(process.env.PORT || '3000');
 let startup = Promise.resolve();
 let redisConnected = false;
 const server = app.listen(PORT, () => {
-    startup = initialize().catch(error => {
+    startup = initialize().catch(async error => {
         startupFailed = true;
         console.error('Startup failed:', safeError(error));
-        if (!shuttingDown) process.exit(1);
+        if (!shuttingDown) {
+            try { await pqBootstrap.close(); } catch { /* Startup stays failed even if cleanup is unavailable. */ }
+            process.exit(1);
+        }
     });
 });
 server.on('request', (_req, res) => res.once('finish', () => {
     if (shuttingDown) server.closeIdleConnections();
 }));
 async function initialize() {
+    await pqBootstrap.start();
     if (shuttingDown) return;
     console.log(`VideoSite running on http://localhost:${PORT}`);
 
@@ -336,6 +347,7 @@ async function initialize() {
     }
     if (shuttingDown) return;
     if (!alreadyInstalled) {
+        if (pqBootstrap.required) throw new Error('pqc_install_state_unavailable');
         const token = ensureInstallToken();
         console.log('VideoSite — FIRST-RUN INSTALL');
         console.log(`  open:  /install?token=${token}`);
@@ -350,9 +362,9 @@ async function initialize() {
     if (process.env.DB_HOST && process.env.DB_NAME) {
         try {
             const { runMigrations } = require('./db/migrations');
-            await runMigrations();
+            await runMigrations({ strict: pqBootstrap.required });
         } catch (err) {
-            if (shuttingDown) throw err;
+            if (shuttingDown || pqBootstrap.required) throw err;
             console.error('Failed to run migrations:', safeError(err));
         }
         if (require('./lib/ssoProtocolPolicy').BACKCHANNEL_PROTOCOL === 2) {
@@ -371,6 +383,28 @@ async function initialize() {
             redisConnected = true;
             if (shuttingDown) return;
 
+            // Overlay the SSO connection config from site_settings (env fallback),
+            // so admin edits in the SSO card take effect for the live OIDC flow.
+            try {
+                await require('./lib/oidc').loadConfig({ strict: pqBootstrap.required });
+                if (shuttingDown) return;
+            } catch (err) {
+                if (shuttingDown) throw err;
+                if (pqBootstrap.required) throw err;
+                console.error('SSO config load failed:', safeError(err));
+            }
+
+        } catch (err) {
+            throw err; // Report a safe error code and retain failure even during stop.
+        }
+    }
+
+    if (shuttingDown) return;
+
+    await migrationAdmission.startBusiness(async () => {
+        if (shuttingDown) return;
+        businessStarted = true;
+        if (redisConnected) {
             // Flush cached role permissions once. A deploy that adds a key to
             // ALL_PERMISSIONS leaves pre-deploy role:perms:* entries missing
             // that key (reads as false) until their 24h TTL expires; flushing
@@ -399,16 +433,6 @@ async function initialize() {
             }
             if (shuttingDown) return;
 
-            // Overlay the SSO connection config from site_settings (env fallback),
-            // so admin edits in the SSO card take effect for the live OIDC flow.
-            try {
-                await require('./lib/oidc').loadConfig();
-                if (shuttingDown) return;
-            } catch (err) {
-                if (shuttingDown) throw err;
-                console.error('SSO config load failed:', safeError(err));
-            }
-
             // Start the periodic write-coalescing flusher (drains dirty:session:user
             // every 15 min into DB). Phase 5 will plug watch + transcode into the
             // same module.
@@ -419,13 +443,7 @@ async function initialize() {
             // SSO event pump: boot-time full role report (self-healing) +
             // the 60s retry sweep for the outbound event queue.
             require('./services/ssoEvents').start();
-        } catch (err) {
-            throw err; // Report a safe error code and retain failure even during stop.
         }
-    }
-
-    if (shuttingDown) return;
-
     // Clean expired sessions every hour
     backgroundTasks.interval(cleanExpiredSessions, 60 * 60 * 1000);
 
@@ -489,6 +507,8 @@ async function initialize() {
         if (shuttingDown) throw err;
         console.error('Failed to reset stale uploads:', safeError(err));
     }
+        if (!shuttingDown) pqBootstrap.startRotations();
+    }, () => { startupFailed = true; void shutdown('migration_admission_failed'); });
 }
 
 // One total budget, including HTTP requests, startup, background work and final
@@ -496,10 +516,13 @@ async function initialize() {
 async function shutdown(signal) {
     if (shuttingDown) return;
     shuttingDown = true;
+    migrationAdmission.stop();
+    pqBootstrap.quiesceRotations();
     console.log(`${signal} received, shutting down...`);
 
     const deadline = setTimeout(() => {
         console.error('Shutdown deadline (25s) exceeded, forcing exit.');
+        pqBootstrap.forceClose();
         process.exit(1);
     }, 25_000);
     let exitCode = 0;
@@ -518,6 +541,7 @@ async function shutdown(signal) {
     }
 
     await startup;
+    await migrationAdmission.settle();
     if (startupFailed) exitCode = 1;
     // Requests may detach durable work while draining. Wait again now admission
     // and startup are closed; track() permits only already-started promises.
@@ -526,7 +550,10 @@ async function shutdown(signal) {
         if (result.status === 'rejected') console.error('Background task failed during stop:', safeError(result.reason));
     }
 
-    if (redisConnected) {
+    try { await pqBootstrap.close(); }
+    catch (err) { exitCode = 1; console.error('PQ runtime close failed:', safeError(err)); }
+
+    if (redisConnected && businessStarted) {
         try {
             // Stop the flusher's interval and drain any remaining dirty sets
             // to DB before disconnecting Redis.

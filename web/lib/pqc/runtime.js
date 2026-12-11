@@ -1,0 +1,551 @@
+import { assertHostTimeReady, configuredHostTimeReadyPath } from './hostTimeReady.js';
+import { stateIoFaulted, StateFileError } from './stateFile.js';
+import path from 'node:path';
+import { createHash } from 'node:crypto';
+import { decodeJwt, decodeProtectedHeader, jwtVerify } from 'jose';
+import { ChallengeBook } from './challenge.js';
+import { DirectoryClient, DirectoryUnavailable } from './client.js';
+import { requireFreshDirectory } from './clock.js';
+import { DurableState } from './durableState.js';
+import { PqcValidationError, requirePqc } from './errors.js';
+import { createLinuxClockGuard } from './linuxClock.js';
+import { LocalPublisher } from './localPublisher.js';
+import { publicKeyManagementStatus } from './keyManagement.js';
+import { PreparedRotationStore } from './preparedRotation.js';
+import { RotationDriver } from './rotationDriver.js';
+import { strongerMode, validateTrustFloor } from './policy.js';
+import { importPublicKey } from './publicKey.js';
+import { MAX_READINESS_TOKEN_BYTES, beginReadiness, signReadinessReply, verifyReadinessReply, verifyReadinessRequest } from './readiness.js';
+import { loadRuntimeTrustConfig, validateRuntimeTrustConfig } from './runtimeConfig.js';
+import { servingInstance as actualServingInstance } from './servingInstance.js';
+import { requiredSigningPurposes } from './serviceProfile.js';
+import { DIRECTORY_CHALLENGE_PATH, directoryDigest, principal, servingInstance } from './schema.js';
+import { validateChallenge } from './challenge.js';
+export const READINESS_PATH = '/pq-directory/v1/readiness';
+export const PUBLIC_PQ_JWKS_PATH = '/pq-directory/v1/jwks';
+const verifiedArtifacts = new WeakSet();
+export function requireVerifiedJwtArtifact(value) {
+    requirePqc(value !== null && typeof value === 'object' && verifiedArtifacts.has(value), 'artifact_not_verified');
+}
+function frozenJson(value) {
+    let nodes = 0;
+    const freeze = (item, depth) => {
+        requirePqc(++nodes <= 20_000 && depth <= 32, 'artifact_claims_limit');
+        if (item !== null && typeof item === 'object') {
+            for (const child of Object.values(item))
+                freeze(child, depth + 1);
+            Object.freeze(item);
+        }
+    };
+    const copy = structuredClone(value);
+    freeze(copy, 0);
+    return copy;
+}
+function artifactType(purpose, channel, typ) {
+    const types = {
+        'oidc-id-token': ['JWT'], 'oidc-access-token': ['at+jwt'], 'client-assertion': ['client-assertion+jwt'],
+        'event-envelope': [channel === 'backchannel-v1' ? 'events+jwt' : 'events-v2+jwt'],
+        'event-receipt': ['events-receipt+jwt'],
+        'access-state-query': [channel === 'backchannel-v1' ? 'backchannel-query+jwt' : 'backchannel-query-v2+jwt'],
+        'access-state-reply': ['backchannel-state-v2+jwt'], 'verdict': ['verdict+jwt'],
+        'key-control': ['key-control-request-v1+jwt', 'key-control-response-v1+jwt'],
+    };
+    requirePqc(typeof typ === 'string' && types[purpose]?.includes(typ), 'artifact_purpose_type_mismatch');
+}
+function durationSeconds(value, fallback = 0) {
+    if (value === undefined)
+        return fallback;
+    if (typeof value === 'number') {
+        requirePqc(Number.isFinite(value) && value >= 0, 'artifact_time_options_invalid');
+        return value;
+    }
+    const match = /^([+]?) ?(\d+(?:\.\d+)?) ?(s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?|w|weeks?|y|yrs?|years?)( from now)?$/i.exec(value);
+    requirePqc(match && !(match[1] && match[4]), 'artifact_time_options_invalid');
+    const units = { s: 1, m: 60, h: 3600, d: 86400, w: 604800, y: 365.25 * 86400 };
+    const result = Math.round(Number(match[2]) * units[match[3].slice(0, 1).toLowerCase()]);
+    requirePqc(Number.isFinite(result) && result >= 0, 'artifact_time_options_invalid');
+    return result;
+}
+function artifactTimes(payload, options, currentSeconds) {
+    const tolerance = durationSeconds(options.clockTolerance);
+    requirePqc(payload.exp === undefined || typeof payload.exp === 'number' && payload.exp > currentSeconds - tolerance, 'artifact_expired');
+    requirePqc(payload.nbf === undefined || typeof payload.nbf === 'number' && payload.nbf <= currentSeconds + tolerance, 'artifact_not_yet_valid');
+    if (options.maxTokenAge !== undefined) {
+        const maximum = durationSeconds(options.maxTokenAge);
+        requirePqc(typeof payload.iat === 'number' && currentSeconds - payload.iat <= maximum + tolerance
+            && payload.iat <= currentSeconds + tolerance, 'artifact_expired');
+    }
+}
+function validateArtifactClaims(check, payload, header) {
+    const result = check(payload, header);
+    if (result && typeof result.then === 'function')
+        void Promise.resolve(result).catch(() => { });
+    requirePqc(result === undefined, 'artifact_claims_must_be_synchronous');
+}
+function origin(value) {
+    const url = new URL(value);
+    requirePqc(url.protocol === 'https:' && !url.username && !url.password && !url.search && !url.hash
+        && url.pathname === '/' && url.origin === value, 'runtime_origin_invalid');
+    return value;
+}
+function algorithms(mode, readiness = false) {
+    return Object.freeze(readiness || mode === 'pq_only' ? ['ML-DSA-65'] : mode === 'both' ? ['EdDSA', 'ML-DSA-65'] : ['EdDSA']);
+}
+function headerIdentity(header) {
+    requirePqc(header && (header.alg === 'EdDSA' || header.alg === 'ML-DSA-65')
+        && typeof header.kid === 'string' && /^[A-Za-z0-9_.:-]{1,200}$/.test(header.kid), 'signature_header_invalid');
+    return { algorithm: header.alg, kid: header.kid, id: header.alg + '\0' + header.kid };
+}
+function metadata(permission, keyId) {
+    return Object.freeze({ issuer: permission.issuer, peer: permission.peer, purpose: permission.purpose,
+        algorithm: permission.algorithm, kid: keyId, anchorEpoch: permission.anchorEpoch,
+        revision: permission.revision, digest: permission.digest, policy: permission.mode });
+}
+function clockError(error) {
+    return !!error && typeof error === 'object' && error.code === 'time_uncertain';
+}
+/** Composition uses explicit trusted ports. Construction does not contact peers,
+ * query a DB, generate keys, provision floors or select a legacy private key. */
+export class PqRuntime {
+    issuer;
+    serving;
+    #peers;
+    #peerClient;
+    #ownClient;
+    #readiness = new ChallengeBook();
+    #readinessControllers = new Set();
+    #closed = false;
+    #closing;
+    #ports;
+    constructor(ports) {
+        this.#ports = ports;
+        requiredSigningPurposes(ports.serviceProfile);
+        const config = validateRuntimeTrustConfig(ports.config);
+        this.issuer = config.issuer;
+        this.serving = servingInstance(ports.serving);
+        this.#peers = config.peers;
+        const ownOrigin = origin(ports.origin);
+        const common = { requester: this.issuer, floors: ports.floors, clock: ports.clock, confirmClock: ports.confirmClock,
+            ...(ports.wait ? { wait: ports.wait } : {}) };
+        this.#peerClient = new DirectoryClient({ ...common, transport: ports.transport,
+            issuers: this.#peers.map(peer => ({ issuer: peer.issuer, anchor: peer.anchor, challengeUrl: peer.origin + DIRECTORY_CHALLENGE_PATH })) });
+        // Own publication never waits for its HTTP listener or another service.
+        this.#ownClient = new DirectoryClient({ ...common,
+            selfTransport: 'in-process',
+            issuers: [{ issuer: this.issuer, anchor: config.ownAnchor, challengeUrl: ownOrigin + DIRECTORY_CHALLENGE_PATH }],
+            transport: async (url, init) => {
+                requirePqc(url === ownOrigin + DIRECTORY_CHALLENGE_PATH && typeof init.body === 'string', 'self_directory_transport_invalid');
+                const token = await ports.publisher.answerChallenge(validateChallenge(JSON.parse(init.body)));
+                return new Response(token, { status: 200, headers: { 'content-type': 'application/jose', 'cache-control': 'no-store' } });
+            } });
+    }
+    operatorRequired() { return stateIoFaulted() || !!this.#ports.rotation?.operatorRequired(); }
+    open() { if (this.operatorRequired())
+        throw new StateFileError('state_io_fault'); if (this.#closed)
+        throw new DirectoryUnavailable('runtime_closed'); }
+    client(issuer) {
+        this.open();
+        if (issuer === this.issuer)
+            return this.#ownClient;
+        requirePqc(this.#peers.some(peer => peer.issuer === issuer), 'runtime_peer_unknown');
+        return this.#peerClient;
+    }
+    hasPeer(issuer) { return this.#peers.some(peer => peer.issuer === issuer); }
+    peerOrigin(issuer) {
+        this.open();
+        const peer = this.#peers.find(value => value.issuer === issuer);
+        requirePqc(peer, 'runtime_peer_unknown');
+        return peer.origin;
+    }
+    async initializeLocal() {
+        this.open();
+        await this.#ports.publisher.inspectLocal();
+        this.#ports.publisherFloor.read();
+        for (const peer of this.#peers) {
+            const floor = validateTrustFloor((await this.#ports.floors.read(peer.issuer)).floor);
+            requirePqc(floor.issuer === peer.issuer && floor.anchorEpoch === peer.anchor.epoch, 'receiver_floor_pin_mismatch');
+        }
+        // Uncertain time may recover automatically; missing/corrupt required state
+        // still fails. No peer request or clock-floor write occurs here.
+        this.#ports.clock.read();
+    }
+    async answerChallenge(value) {
+        this.open();
+        const token = await this.#ports.publisher.answerChallenge(validateChallenge(value));
+        this.open();
+        return token;
+    }
+    async publicJwks() {
+        this.open();
+        const snapshot = await this.#ports.publisher.readPublic();
+        return { keys: snapshot.keys.filter(key => key.state === 'active' || key.state === 'retiring').map(key => key.publicKey) };
+    }
+    /** No private key is returned. Clock confirmation can recover after a normal
+     * reboot, but never resets a floor or overrides the OS-clock guard. */
+    async ensureBusinessTime() {
+        this.open();
+        await this.#ports.publisher.readPublic();
+        await this.#ownClient.getBusinessDirectory(this.issuer);
+    }
+    async keyStatus(operationId) {
+        this.open();
+        for (let attempt = 0; attempt < 2; attempt++) {
+            const snapshot = await this.#ports.publisher.readPublic(), rotation = await this.rotationStatus(operationId);
+            const current = await this.#ports.publisher.readPublic();
+            if (directoryDigest(snapshot) !== directoryDigest(current))
+                continue;
+            return publicKeyManagementStatus({ profile: 'pq', issuer: snapshot.issuer, anchorEpoch: snapshot.anchorEpoch,
+                revision: snapshot.revision, keys: snapshot.keys.map(key => ({ kid: key.publicKey.kid, alg: 'ML-DSA-65',
+                    status: key.state, purposes: [...key.purposes] })), rotation });
+        }
+        throw new DirectoryUnavailable('key_status_changed');
+    }
+    async rotationStatus(operationId) {
+        this.open();
+        requirePqc(this.#ports.rotation, 'rotation_unavailable');
+        return this.#ports.rotation.status(operationId);
+    }
+    /** Admin callers supply only an idempotency UUID. Scope comes from already
+     * published server policy; an HTTP body cannot add peers or signing purposes. */
+    async startRotation(operationId) {
+        this.open();
+        requirePqc(this.#ports.rotation, 'rotation_unavailable');
+        const snapshot = await this.#ports.publisher.readPublic();
+        const peers = Object.keys(snapshot.peers).sort();
+        requirePqc(peers.length > 0 && peers.every(peer => this.hasPeer(peer)), 'rotation_peer_unavailable');
+        const purposes = [...requiredSigningPurposes(this.#ports.serviceProfile)];
+        return this.#ports.rotation.start({ operationId, peers, purposes });
+    }
+    async advanceRotation(expectedOperationId) {
+        this.open();
+        requirePqc(this.#ports.rotation, 'rotation_unavailable');
+        return this.#ports.rotation.advance(expectedOperationId);
+    }
+    async signer(peer, purpose) {
+        this.open();
+        principal(peer);
+        await this.#ports.publisher.readPublic();
+        if (purpose !== 'key-readiness')
+            await this.#ownClient.getBusinessDirectory(this.issuer);
+        try {
+            return await this.#ports.publisher.signer(peer, purpose);
+        }
+        catch (error) {
+            if (!clockError(error) || purpose === 'key-readiness')
+                throw error;
+            this.#ports.publisher.invalidateDirectoryCache();
+            await this.#ownClient.getBusinessDirectory(this.issuer);
+            return this.#ports.publisher.signer(peer, purpose);
+        }
+    }
+    async pair(issuer, peer, readiness = false) {
+        if (issuer === this.issuer)
+            await this.#ports.publisher.readPublic();
+        const client = this.client(issuer);
+        const value = readiness ? await client.getVerified(issuer) : await client.getBusinessDirectory(issuer);
+        const floor = validateTrustFloor((await this.#ports.floors.read(issuer)).floor);
+        requireFreshDirectory(value.lease, this.#ports.clock.read());
+        requirePqc(floor.issuer === issuer && floor.anchorEpoch === value.snapshot.anchorEpoch
+            && floor.revision === value.snapshot.revision && floor.contentDigest === value.contentDigest, 'trust_floor_not_current');
+        const published = value.snapshot.peers[peer], retained = floor.peers[peer];
+        requirePqc(published && retained, 'runtime_peer_policy_missing');
+        requirePqc(readiness || value.snapshot.keys.length > 0, 'operational_keys_unavailable');
+        return { value, floor, mode: strongerMode(published.policy, retained.policy) };
+    }
+    async verification(issuer, purpose, options = {}) {
+        this.open();
+        const peer = principal(options.peer ?? this.issuer);
+        requirePqc(peer === this.issuer || issuer === this.issuer, 'runtime_verifier_peer_invalid');
+        const channel = options.channel ?? this.#ports.channelForPurpose(purpose);
+        const initial = await this.pair(issuer, peer, purpose === 'key-readiness');
+        const accepted = algorithms(initial.mode, purpose === 'key-readiness');
+        if (accepted.includes('EdDSA'))
+            requirePqc(typeof options.legacyKeys === 'function', 'explicit_legacy_resolver_required');
+        const resolved = new Map();
+        const postchecked = new Set();
+        const permission = async (header) => {
+            this.open();
+            const selected = headerIdentity(header);
+            if (issuer === this.issuer)
+                await this.#ports.publisher.readPublic();
+            requirePqc(accepted.includes(selected.algorithm), 'signature_algorithm_denied');
+            const value = await this.client(issuer).permission({ issuer, peer, purpose, operation: 'verify', channel,
+                algorithm: selected.algorithm, kid: selected.kid });
+            return { selected, value };
+        };
+        const current = async (header) => {
+            const { selected, value } = await permission(header), previous = resolved.get(selected.id);
+            requirePqc(previous, 'signature_key_not_resolved');
+            requirePqc(selected.algorithm !== 'ML-DSA-65' || value.key?.publicKey.pub === previous.publicKey, 'signature_key_changed');
+            return metadata(value, selected.kid);
+        };
+        const policy = { algorithms: accepted,
+            keys: async (header, flattened) => {
+                const { selected, value } = await permission(header);
+                if (selected.algorithm === 'EdDSA') {
+                    requirePqc(options.legacyKeys, 'explicit_legacy_resolver_required');
+                    const key = await options.legacyKeys(header, flattened);
+                    resolved.set(selected.id, {});
+                    return key;
+                }
+                requirePqc(value.key, 'operational_key_unavailable');
+                const key = await importPublicKey(value.key.publicKey, 'operational');
+                resolved.set(selected.id, { publicKey: value.key.publicKey.pub });
+                return key;
+            },
+            assertCurrent: async (header) => { const value = await current(header); postchecked.add(value.algorithm + '\0' + value.kid); },
+            metadataFor: async (header) => {
+                const selected = headerIdentity(header);
+                requirePqc(postchecked.has(selected.id), 'signature_not_postchecked');
+                return current(header);
+            },
+            verifyArtifact: async (token, verifyOptions, validateClaims) => {
+                this.open();
+                requirePqc(typeof token === 'string' && Buffer.byteLength(token) <= 262_144
+                    && typeof validateClaims === 'function', 'artifact_input_invalid');
+                artifactType(purpose, channel, verifyOptions.typ);
+                const audiences = Array.isArray(verifyOptions.audience) ? verifyOptions.audience : [verifyOptions.audience];
+                requirePqc(audiences.length > 0 && audiences.length <= 8 && audiences.every(value => typeof value === 'string' && value.length > 0), 'artifact_audience_required');
+                const header = decodeProtectedHeader(token);
+                const { allowLegacyMissingTyp, ...provided } = verifyOptions;
+                requirePqc(allowLegacyMissingTyp === undefined || allowLegacyMissingTyp === true && purpose === 'client-assertion', 'artifact_legacy_type_invalid');
+                const options = { ...provided, issuer, algorithms: [...accepted],
+                    currentDate: provided.currentDate ?? new Date(this.#ports.clock.read().wallTimeMs) };
+                if (allowLegacyMissingTyp && header.alg === 'EdDSA' && header.typ === undefined)
+                    delete options.typ;
+                const result = await jwtVerify(token, policy.keys, options);
+                const payload = frozenJson(result.payload), protectedHeader = frozenJson(result.protectedHeader);
+                validateArtifactClaims(validateClaims, payload, protectedHeader);
+                await policy.assertCurrent(protectedHeader);
+                const evidence = await current(protectedHeader);
+                this.open();
+                // No awaits follow the final checks: metadata acquisition itself may
+                // have crossed exp/nbf/maxAge or the domain's nonce/profile deadline.
+                artifactTimes(payload, verifyOptions, Math.floor(this.#ports.clock.read().wallTimeMs / 1000));
+                validateArtifactClaims(validateClaims, payload, protectedHeader);
+                const artifact = Object.freeze({ payload, protectedHeader, metadata: Object.freeze({ ...evidence }),
+                    tokenDigest: createHash('sha256').update(token).digest('hex') });
+                verifiedArtifacts.add(artifact);
+                return artifact;
+            },
+        };
+        return Object.freeze(policy);
+    }
+    async verifyArtifact(issuer, purpose, token, options, validateClaims, resolution = {}) {
+        return (await this.verification(issuer, purpose, resolution)).verifyArtifact(token, options, validateClaims);
+    }
+    async sessionPolicy(issuer) {
+        const initial = await this.pair(issuer, this.issuer);
+        const accepted = algorithms(initial.mode), revoked = Object.freeze([...initial.floor.revokedKids]);
+        return Object.freeze({ issuer, algorithms: accepted, revokedKids: revoked,
+            metadata: Object.freeze({ revision: initial.value.snapshot.revision, policy: initial.mode }),
+            assertCurrent: async () => {
+                const now = await this.pair(issuer, this.issuer);
+                requirePqc(JSON.stringify(algorithms(now.mode)) === JSON.stringify(accepted)
+                    && JSON.stringify(now.floor.revokedKids) === JSON.stringify(revoked), 'session_policy_changed');
+            } });
+    }
+    async prepareReadiness(peer, phase) {
+        this.open();
+        requirePqc(this.hasPeer(peer), 'runtime_peer_unknown');
+        const snapshot = await this.#ports.publisher.readPublic(), selected = await this.#ports.publisher.signer(peer, 'key-readiness');
+        requirePqc(selected.kind === 'pq' && selected.permission.digest === directoryDigest(snapshot), 'readiness_signer_obsolete');
+        const entry = snapshot.keys.find(key => key.publicKey.kid === selected.kid);
+        requirePqc(entry, 'readiness_key_missing');
+        const pending = await beginReadiness(snapshot, this.#ports.publisherFloor.read().value, { issuer: this.issuer, publicKey: entry.publicKey, key: selected.key }, peer, phase, this.serving, this.#readiness, this.#ports.clock);
+        try {
+            await selected.assertCurrent();
+            return pending;
+        }
+        catch (error) {
+            this.#readiness.cancel(pending.pending);
+            throw error;
+        }
+    }
+    async answerReadiness(token) {
+        this.open();
+        requirePqc(typeof token === 'string' && Buffer.byteLength(token) <= MAX_READINESS_TOKEN_BYTES, 'readiness_token_invalid');
+        let issuer;
+        try {
+            issuer = principal(decodeJwt(token).iss);
+        }
+        catch {
+            throw new PqcValidationError('readiness_issuer_invalid');
+        }
+        requirePqc(this.hasPeer(issuer), 'runtime_peer_unknown');
+        let directory = await this.#peerClient.getVerified(issuer);
+        let request;
+        try {
+            request = await verifyReadinessRequest(token, { directory, floors: this.#ports.floors, clock: this.#ports.clock,
+                expectedIssuer: issuer, expectedAudience: this.issuer, expectedRequester: directory.serving });
+        }
+        catch (error) {
+            if (!(error instanceof PqcValidationError) || !['readiness_request_binding', 'readiness_instance_mismatch',
+                'readiness_directory_instance_mismatch', 'trust_floor_not_current', 'operational_key_unavailable'].includes(error.code))
+                throw error;
+            directory = await this.#peerClient.refresh(issuer);
+            request = await verifyReadinessRequest(token, { directory, floors: this.#ports.floors, clock: this.#ports.clock,
+                expectedIssuer: issuer, expectedAudience: this.issuer, expectedRequester: directory.serving });
+        }
+        const snapshot = await this.#ports.publisher.readPublic(), selected = await this.#ports.publisher.signer(issuer, 'key-readiness');
+        requirePqc(selected.kind === 'pq' && selected.permission.digest === directoryDigest(snapshot), 'readiness_signer_obsolete');
+        const entry = snapshot.keys.find(key => key.publicKey.kid === selected.kid);
+        requirePqc(entry, 'readiness_key_missing');
+        const reply = await signReadinessReply(request, snapshot, this.#ports.publisherFloor.read().value, { issuer: this.issuer, publicKey: entry.publicKey, key: selected.key }, this.serving);
+        await selected.assertCurrent();
+        return reply;
+    }
+    async completeReadiness(pending, token, options = {}) {
+        this.open();
+        requirePqc(pending.issuer === this.issuer && this.hasPeer(pending.peer), 'readiness_peer_invalid');
+        let directory = options.freshDirectory ? await this.#peerClient.refreshAfter(pending.peer, { bootId: pending.pending.bootId, monotonicMs: pending.pending.sentAtMonotonicMs }, options.signal) : await this.#peerClient.getVerified(pending.peer);
+        const verify = () => verifyReadinessReply(token, { pending, challenges: this.#readiness, directory, floors: this.#ports.floors,
+            clock: this.#ports.clock, expectedResponder: directory.serving });
+        try {
+            const proof = await verify();
+            this.open();
+            return proof;
+        }
+        catch (error) {
+            if (!(error instanceof PqcValidationError) || !['readiness_reply_binding', 'readiness_instance_mismatch',
+                'readiness_directory_instance_mismatch', 'trust_floor_not_current', 'operational_key_unavailable'].includes(error.code))
+                throw error;
+            directory = await this.#peerClient.refresh(pending.peer);
+            const proof = await verify();
+            this.open();
+            return proof;
+        }
+    }
+    async performReadiness(peer, phase, options = {}) {
+        const pending = await this.prepareReadiness(peer, phase), pin = this.#peers.find(value => value.issuer === peer);
+        this.open();
+        const controller = new AbortController();
+        this.#readinessControllers.add(controller);
+        try {
+            const response = await this.#ports.transport(pin.origin + READINESS_PATH, { method: 'POST', redirect: 'manual', credentials: 'omit',
+                headers: { 'content-type': 'application/jose', accept: 'application/jose' }, body: pending.requestToken,
+                signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]) });
+            this.open();
+            if (response.status !== 200 || response.redirected || response.headers.get('cf-mitigated')
+                || !/^application\/jose(?:\s*;|$)/i.test(response.headers.get('content-type') ?? '')) {
+                await response.body?.cancel().catch(() => { });
+                throw new DirectoryUnavailable('readiness_http_unavailable');
+            }
+            const reader = response.body?.getReader();
+            requirePqc(reader, 'readiness_body_missing');
+            const chunks = [];
+            let size = 0;
+            try {
+                for (;;) {
+                    const part = await reader.read();
+                    if (part.done)
+                        break;
+                    size += part.value.byteLength;
+                    requirePqc(size <= MAX_READINESS_TOKEN_BYTES, 'readiness_response_limit');
+                    chunks.push(part.value);
+                }
+                return await this.completeReadiness(pending, new TextDecoder('utf8', { fatal: true }).decode(Buffer.concat(chunks)), { ...options, signal: controller.signal });
+            }
+            finally {
+                await reader.cancel().catch(() => { });
+                reader.releaseLock();
+            }
+        }
+        catch (error) {
+            this.#readiness.cancel(pending.pending);
+            throw error;
+        }
+        finally {
+            this.#readinessControllers.delete(controller);
+        }
+    }
+    close() {
+        if (this.#closing)
+            return this.#closing;
+        this.#closed = true;
+        this.#closing = Promise.resolve().then(async () => {
+            const settleRotation = this.#ports.rotation?.close();
+            for (const controller of this.#readinessControllers)
+                controller.abort();
+            // Even failed client cleanup must not skip an in-flight mutation's actual
+            // settlement. Only then may the owned sealing-key copy be cleared.
+            const settled = await Promise.allSettled([this.#peerClient.close(), this.#ownClient.close(), settleRotation]);
+            this.#ports.publisher.invalidateDirectoryCache();
+            await this.#ports.dispose?.();
+            if (settled.some(result => result.status === 'rejected'))
+                throw new DirectoryUnavailable('runtime_close_unavailable');
+        });
+        return this.#closing;
+    }
+}
+export function runtimeStatePaths(directory, issuer) {
+    requirePqc(path.isAbsolute(directory) && path.normalize(directory) === directory, 'runtime_state_path_invalid');
+    return { purpose: path.join(directory, 'purpose.bin'), publisher: path.join(directory, 'publisher-floor.json'),
+        clock: path.join(directory, 'clock-floor.json'),
+        rotation: path.join(directory, 'rotation.bin'),
+        receiver: (peer) => path.join(directory, 'receiver-' + createHash('sha256').update(principal(peer)).digest('hex') + '.json'),
+        issuer: principal(issuer) };
+}
+/** Local initialization only. Missing declared state is never interpreted as
+ * permission to provision or to return an implicit legacy runtime. */
+export async function openPqRuntime(options) {
+    assertHostTimeReady(options.hostTimeReadyFile ?? configuredHostTimeReadyPath());
+    const inUsePurposes = requiredSigningPurposes(options.serviceProfile);
+    const config = loadRuntimeTrustConfig(options.paths.file);
+    requirePqc(config.issuer === options.expectedIssuer && config.privateSealing === options.privateSealing.mode, 'runtime_identity_or_sealing_mismatch');
+    const paths = runtimeStatePaths(options.paths.stateDirectory, config.issuer);
+    const sealing = options.privateSealing.mode === 'aes-256-gcm'
+        ? { mode: 'aes-256-gcm', key: Uint8Array.from(options.privateSealing.key) } : { mode: 'os-protected' };
+    const publisherFloor = new DurableState(paths.publisher, { issuer: config.issuer, storeId: config.storeId, kind: 'publisher-floor' }, validateTrustFloor);
+    const clock = createLinuxClockGuard(paths.clock, config.issuer, config.storeId);
+    const receivers = new Map(config.peers.map(peer => [peer.issuer,
+        new DurableState(paths.receiver(peer.issuer), { issuer: peer.issuer, storeId: config.storeId, kind: 'receiver-floor' }, validateTrustFloor)]));
+    const floors = {
+        read: async (issuer) => {
+            if (issuer === config.issuer) {
+                const row = publisherFloor.read();
+                return { generation: row.generation, floor: row.value };
+            }
+            const store = receivers.get(issuer);
+            requirePqc(store, 'runtime_peer_unknown');
+            const row = store.read();
+            return { generation: row.generation, floor: row.value };
+        },
+        compareAndSwap: async (issuer, generation, next) => {
+            requirePqc(issuer !== config.issuer, 'publisher_floor_read_only_adapter');
+            const store = receivers.get(issuer);
+            requirePqc(store, 'runtime_peer_unknown');
+            return store.compareAndSwap(generation, next);
+        },
+    };
+    try {
+        const serving = actualServingInstance(options.build);
+        const publisher = new LocalPublisher({ file: paths.purpose, binding: { issuer: config.issuer, storeId: config.storeId, sealing },
+            anchorPin: { storeId: config.storeId, anchor: config.ownAnchor }, publisherFloor, clock, serving,
+            channelForPurpose: options.channelForPurpose, inUsePurposes: () => inUsePurposes });
+        let runtime;
+        const rotation = new RotationDriver({ publisher, prepared: new PreparedRotationStore(paths.rotation, { issuer: config.issuer, storeId: config.storeId, sealing }),
+            performReadiness: (peer, phase, options) => runtime.performReadiness(peer, phase, options), confirmBusinessTime: () => runtime.ensureBusinessTime() });
+        runtime = new PqRuntime({ serviceProfile: options.serviceProfile, config, origin: options.origin, serving, publisher, publisherFloor, floors, clock, rotation,
+            transport: options.transport, channelForPurpose: options.channelForPurpose,
+            confirmClock: async (_issuer, value) => {
+                try {
+                    await clock.confirmPeerTime(value.lease.publisherTimeSeconds, value.lease.sentAtMonotonicMs, value.lease.bootId);
+                    return 'confirmed';
+                }
+                catch (error) {
+                    if (clockError(error))
+                        return 'uncertain';
+                    throw error;
+                }
+            }, dispose: () => { if (sealing.mode === 'aes-256-gcm')
+                sealing.key.fill(0); } });
+        await runtime.initializeLocal();
+        return runtime;
+    }
+    catch (error) {
+        if (sealing.mode === 'aes-256-gcm')
+            sealing.key.fill(0);
+        throw error;
+    }
+}

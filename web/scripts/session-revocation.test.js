@@ -7,6 +7,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const crypto = require('node:crypto');
+const signaturePolicy = require('../lib/sessionSignaturePolicy');
 
 function load(relative, dependencies, globals = {}) {
     const file = path.join(__dirname, '..', relative), module = { exports: {} };
@@ -56,6 +57,8 @@ function redisFixture() {
 }
 function fixture() {
     const now = Date.now(), redis = redisFixture(), rows = new Map(), states = new Map();
+    const policy = { issuer: 'https://issuer.example.invalid', algorithms: ['EdDSA'], revokedKids: [], assertCurrent() {} };
+    const gate = signaturePolicy.createSessionSignatureGate({ sessionPolicy: async () => policy });
     const uid = '00000000000000000000000000000001', sid = 'synthetic-local-session', ssoSid = '00000000-0000-4000-8000-000000000010';
     const row = { session_id: sid, user_id: uid, last_seen: new Date(now), last_sign_in: new Date(now),
         ip_address: '127.0.0.1', user_agent: 'fixture', sso_sid: ssoSid, sso_expires_at: new Date(now + 3600000),
@@ -101,10 +104,10 @@ function fixture() {
         }
         if (sql === 'UPDATE sso_session_state SET revoked=1 WHERE sso_sid=?') { states.get(args[0]).revoked = 1; return [{ affectedRows: 1 }]; }
         if (sql.startsWith('INSERT INTO sessions ')) {
-            const [id, user, seen, signIn, agent, ip, sso, expires, generation] = args;
+            const [id, user, seen, signIn, agent, ip, sso, expires, generation, evidence] = args;
             rows.set(id, { session_id: id, user_id: user.toString('hex'), last_seen: seen, last_sign_in: signIn,
                 user_agent: agent, ip_address: ip, sso_sid: sso, sso_expires_at: expires,
-                sso_role_generation: String(generation), stepup_at: null, stepup_method: null });
+                sso_role_generation: String(generation), sso_signature_evidence: evidence, stepup_at: null, stepup_method: null });
             return [{ affectedRows: 1 }];
         }
         if (sql.startsWith('UPDATE sessions SET stepup_at = ?, stepup_method = ?')) {
@@ -127,18 +130,18 @@ function fixture() {
     const catalog = load('services/ssoCatalogStore.js', { 'node:crypto': crypto, '../lib/ssoRoleProtocol': protocol, '../lib/sqlTransaction': require('../lib/sqlTransaction') });
     const cache = load('services/cache/sessionCache.js', { '../redis': { getClient: () => redis } });
     const reloadSessions = () => load('config/session.js', { crypto, './database': { getPool: () => pool, idBuf: id => Buffer.from(id, 'hex') },
-        '../services/cache/sessionCache': cache, '../services/cache/settingsCache': settings, '../services/ssoCatalogStore': catalog }, { Date: sessionClock });
+        '../services/cache/sessionCache': cache, '../services/cache/settingsCache': settings, '../services/ssoCatalogStore': catalog, '../lib/sessionSignaturePolicy': signaturePolicy }, { Date: sessionClock });
     const sessions = reloadSessions();
     const authority = { subject_id: '00000000-0000-4000-8000-000000000001', role_id: 2, blocked: 0, effects_pending: 0, session_generation: '0' };
     const auth = load('middleware/auth.js', {
-        '../config/session': sessions,
+        '../config/session': sessions, '../services/sessionSignature': { checkSessionSignature: value => gate.check(value) },
         '../services/permissionService': { resolveAuthBundle: async () => ({ role_id: 2, permission_level: 10, permissions: { fixtureRead: true } }) },
         '../services/cache/userCache': { getUserMeta: async () => ({ role_id: 2, username: 'fixture', display_name: 'Fixture' }) },
         '../services/ssoRoleAuthority': { service: () => ({ sessionState: async () => authority, completeEffects: async () => {} }) },
         '../lib/ssoRoleProtocol': protocol, '../services/ssoActivity': { reportActivity: async () => {} },
         '../services/userService': { invalidateUserCaches: async () => {} },
     }, { process: { env: {} } });
-    return { now, uid, sid, ssoSid, row, rows, states, redis, cache, sessions, authority, reloadSessions, auth,
+    return { now, uid, sid, ssoSid, row, rows, states, redis, cache, sessions, authority, reloadSessions, auth, policy,
         settingsGate() { settingsBarrier = barrier(); return settingsBarrier; },
         deletionGate() { deletionBarrier = barrier(); return deletionBarrier; },
         stepupLockGate() { stepupLockBarrier = barrier(); return stepupLockBarrier; },
@@ -153,8 +156,8 @@ function fixture() {
             const cleared = [];
             const res = { locals: {}, clearCookie(name, options) { cleared.push({ name, options }); }, status(code) { this.statusCode = code; return this; }, json() { return this; } };
             const req = { cookies: { ...extraCookies, sid: id }, headers: {}, socket: { remoteAddress: '127.0.0.1' }, originalUrl: '/api/fixture' };
-            await auth.loadUser(req, res, () => {});
-            let admitted = false; auth.requireAuth(req, res, () => { admitted = true; });
+            let loaded = false; await auth.loadUser(req, res, () => { loaded = true; });
+            let admitted = false; if (loaded) auth.requireAuth(req, res, () => { admitted = true; });
             return { admitted, user: res.locals.user, status: res.statusCode || 200, cleared };
         },
     };
@@ -275,7 +278,7 @@ test('SQL outage fails closed despite a warm valid session cache', async () => {
     const f = fixture(); await f.seedCache(); f.failSql();
     await assert.rejects(f.sessions.getSession(f.sid), /synthetic_sql_unavailable/);
     await assert.rejects(f.sessions.getSessionById(f.sid), /synthetic_sql_unavailable/);
-    assert.equal((await f.authorize()).admitted, false);
+    const denied = await f.authorize(); assert.equal(denied.admitted, false); assert.equal(denied.status, 503); assert.deepEqual(denied.cleared, []); assert.ok(f.rows.has(f.sid));
 });
 test('normal login replacement creates a fresh SQL session under the same valid SSO sid', async () => {
     const f = fixture(); await f.seedCache();
@@ -381,4 +384,31 @@ test('expired flow cannot stamp after waiting for the terminal-state lock', asyn
     await gate.entered; f.advanceClock(600000); gate.release();
     assert.equal(await pending, false);
     assert.equal(f.row.stepup_at, null);
+});
+
+const PQ_EVIDENCE = { algorithm: 'ML-DSA-65', kid: 'pq-synthetic', issuer: 'https://issuer.example.invalid', revision: '9', policy: 'required' };
+test('SQL provenance is immutable authority; Redis cannot relabel a legacy session', async () => {
+    const f = fixture(); await f.seedCache(); f.redis.hashes.get('session:user:' + f.sid).sso_signature_evidence = JSON.stringify(PQ_EVIDENCE);
+    assert.equal((await f.sessions.getSession(f.sid)).sso_signature_evidence, null);
+    f.policy.algorithms = ['ML-DSA-65']; const result = await f.authorize();
+    assert.equal(result.status, 401); assert.equal(result.admitted, false); assert.ok(!f.rows.has(f.sid));
+    assert.equal(f.states.size, 0, 'fresh login must not terminally revoke the master SID');
+    const fresh = await f.sessions.createSession(f.uid, null, null, f.ssoSid, new Date(f.now + 3600000), '0', PQ_EVIDENCE);
+    assert.notEqual(fresh, f.sid); assert.deepEqual((await f.sessions.getSession(fresh)).sso_signature_evidence, PQ_EVIDENCE);
+    assert.equal((await f.authorize(fresh)).admitted, true);
+    await f.sessions.updateSessionActivity(fresh, '192.0.2.1', 'updated');
+    assert.deepEqual((await f.sessions.getSession(fresh)).sso_signature_evidence, PQ_EVIDENCE);
+});
+test('explicitly revoked PQ key forces only a local fresh login; merely unpublished key remains valid', async () => {
+    const f = fixture(); f.row.sso_signature_evidence = JSON.stringify(PQ_EVIDENCE); f.policy.algorithms = ['ML-DSA-65'];
+    assert.equal((await f.authorize()).admitted, true); f.policy.revokedKids = [PQ_EVIDENCE.kid];
+    assert.equal((await f.authorize()).status, 401); assert.equal(f.states.size, 0);
+});
+test('malformed stored provenance and uncertain current policy are retryable without destructive cleanup', async () => {
+    for (const proof of ['{broken', '{}', 'null', JSON.stringify({ ...PQ_EVIDENCE, algorithm: 'RS256' })]) {
+        const f = fixture(); f.row.sso_signature_evidence = proof; f.policy.algorithms = ['ML-DSA-65'];
+        const result = await f.authorize(); assert.equal(result.status, 503); assert.deepEqual(result.cleared, []); assert.ok(f.rows.has(f.sid));
+    }
+    const f = fixture(); f.policy.algorithms = ['ML-DSA-65']; f.policy.assertCurrent = async () => { throw Error('changed'); };
+    const result = await f.authorize(); assert.equal(result.status, 503); assert.deepEqual(result.cleared, []); assert.ok(f.rows.has(f.sid));
 });

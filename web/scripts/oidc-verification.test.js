@@ -16,7 +16,7 @@ async function fixture({ customFetchKind = 'symbol' } = {}) {
         keys[alg] = await jose.generateKeyPair(alg, { extractable: true });
         publicKeys.push({ ...await jose.exportJWK(keys[alg].publicKey), alg, kid: alg });
     }
-    let resolverCreations = 0;
+    let resolverCreations = 0; const settings = new Map();
     const dependencies = {
         crypto, fs: new Proxy({}, { get() { throw Error('unexpected_file_access'); } }), path,
         jose: { ...jose, customFetch: customFetchKind === 'symbol' ? jose.customFetch : customFetchKind === 'missing' ? undefined : 'wrong-version-hook', createRemoteJWKSet(url, options) {
@@ -27,14 +27,15 @@ async function fixture({ customFetchKind = 'symbol' } = {}) {
         } },
         './ssoPublicJwks': require('../lib/ssoPublicJwks'),
         './ssoProtocolPolicy': { BACKCHANNEL_PROTOCOL: 1 },
-        '../services/cache/settingsCache': { getSetting: async () => null },
+        './ssoCrypto': require('../lib/ssoCrypto'), './ssoSignaturePolicy': require('../lib/ssoSignaturePolicy'), './pqApplicationAdapter': require('../lib/pqApplicationAdapter'),
+        '../services/cache/settingsCache': { getSetting: async key => settings.get(key) ?? null },
         '../services/s2sFetch': { s2sFetch: async () => { throw Error('unexpected_network'); } },
         '../services/clientSigningKeys': {},
     };
     const file = path.join(__dirname, '..', 'lib/oidc.js'), module = { exports: {} };
     const source = fs.readFileSync(file, 'utf8').replace("import('jose')", "Promise.resolve(require('jose'))");
     vm.runInNewContext('(function(require,module,exports){\n' + source + '\n})', {
-        process: { env: { SSO_ISSUER: ISSUER, OIDC_CLIENT_ID: CLIENT, OIDC_POST_LOGOUT_REDIRECT: 'https://video.example.invalid/' } },
+        process: { env: { SSO_ISSUER: ISSUER, OIDC_CLIENT_ID: CLIENT, OIDC_POST_LOGOUT_REDIRECT: 'https://video.example.invalid/', OIDC_REDIRECT_URI: 'https://video.example.invalid/auth/callback' } },
         __dirname: '/fixture', URL, URLSearchParams, Date, Buffer, console,
     }, { filename: file })(id => { assert.ok(Object.hasOwn(dependencies, id), id); return dependencies[id]; }, module, module.exports);
     const now = Math.floor(Date.now() / 1000);
@@ -44,7 +45,7 @@ async function fixture({ customFetchKind = 'symbol' } = {}) {
             .setIssuer(ISSUER).setAudience(CLIENT).setIssuedAt(now).setExpirationTime(now + 120)
             .sign(keys[alg].privateKey);
     }
-    return { oidc: module.exports, sign, get resolverCreations() { return resolverCreations; } };
+    return { oidc: module.exports, sign, settings, get resolverCreations() { return resolverCreations; } };
 }
 
 test('ID verifier accepts the current sender JWT type and binds a nonempty expected nonce', async () => {
@@ -110,4 +111,24 @@ test('incompatible jose customFetch hook fails closed before constructing a defa
         await assert.rejects(f.oidc.verifyIdToken(await f.sign('JWT', { nonce: 'n' }), 'n'), { code: 'sso_jwks_transport_unavailable' });
         assert.equal(f.resolverCreations, 0);
     }
+});
+
+test('actual OIDC composition seals PQ trust, reads PQ key status and disables legacy initialization', async () => {
+    const f = await fixture(), jose = await import('jose'), pair = await jose.generateKeyPair('ML-DSA-65'), calls = [];
+    const runtime = { issuer: CLIENT, signer: async (peer, purpose) => { calls.push({ peer, purpose }); return { kind: 'pq', algorithm: 'ML-DSA-65', kid: 'pq', key: pair.privateKey, assertCurrent() {} }; },
+        keyStatus: async () => ({ profile: 'pq', revision: '2', keys: [{ kid: 'pq', status: 'active' }], rotation: null }),
+        verification: async () => { throw Error('not_used'); } };
+    const expected = { issuer: CLIENT, peer: ISSUER, origin: 'https://video.example.invalid' };
+    f.oidc.installPqRuntime(runtime, expected); await f.oidc.loadConfig({ strict: true });
+    assert.equal(jose.decodeProtectedHeader(await f.oidc.signClientAssertion('/token')).alg, 'ML-DSA-65');
+    assert.deepEqual(calls[0], { peer: ISSUER, purpose: 'client-assertion' });
+    assert.throws(() => f.oidc.installPqRuntime(runtime, expected), /pqc_identity_mismatch/);
+    await assert.rejects(f.oidc.rotateClientKey(), /pqc_operation_invalid/);
+    assert.equal((await f.oidc.clientKeyInfo()).profile, 'pq');
+    await assert.rejects(f.oidc.ensureClientKey(), /pqc_operator_control_required/);
+    for (const [key, value] of [['sso_issuer', 'https://other.invalid'], ['sso_client_id', 'other'], ['site_hostname', 'other.invalid']]) {
+        f.settings.set(key, value); await assert.rejects(f.oidc.loadConfig({ strict: true }), /sso_config_unavailable/); f.settings.delete(key);
+        await f.oidc.signClientAssertion('/token'); assert.equal(calls.at(-1).peer, ISSUER);
+    }
+    assert.equal(f.resolverCreations, 0, 'PQ-only signing never opens the legacy resolver or private-key source');
 });

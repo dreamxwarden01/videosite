@@ -127,6 +127,7 @@ function serverFixture(options = {}) {
         morgan, compression: noOp, 'cookie-parser': noOp,
         './config/session': { cleanExpiredSessions: async () => {} },
         './lib/backgroundTasks': backgroundTasks,
+        './services/pqRuntime': { controller: { required: false, start: async () => {}, middleware: (_req, _res, next) => next(), close: async () => {}, forceClose() {} } },
         './lib/ssoProtocolPolicy': { BACKCHANNEL_PROTOCOL: 1 },
         './routes/publicJwks': { publicJwksRouter: noOp },
         './routes/fonts': { fontsRouter: noOp },
@@ -181,7 +182,7 @@ test('real server waits HTTP, active jobs and final flush before Redis/database 
 
 test('shutdown during install-state resolution never starts Redis or pumps, and skips unconnected flush', async () => {
     const install = deferred(), f = serverFixture({ install });
-    f.listen(); const done = f.signals.SIGTERM(); await turn();
+    f.listen(); await turn(); const done = f.signals.SIGTERM(); await turn();
     assert.equal(f.events.includes('db-close'), false);
     install.resolve(true); await done;
     assert.deepEqual(f.events, ['http-close', 'quit', 'db-close']);

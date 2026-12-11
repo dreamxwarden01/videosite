@@ -135,6 +135,8 @@ export default function SsoSettings() {
 
   const [rotating, setRotating] = useState(false);
   const pendingKey = config?.client_key?.rotation;
+  const pqKey = config?.client_key?.profile === 'pq';
+  const rotationOperation = useRef(null);
   const loadKey = useCallback(async () => {
     const generation=++keyReadGeneration.current;
     try {
@@ -146,10 +148,11 @@ export default function SsoSettings() {
       setOrig(c => ({ ...c, client_key: data }));setKeyChecked(true);
       if (unresolvedRotation.current) {
         const { previousKid } = unresolvedRotation.current;
-        if (data.rotation) showToast('Client key rotation is scheduled.', 'success');
+        if (data.rotation) showToast(data.profile === 'pq' ? `Client key rotation: ${data.rotation.phase}.` : 'Client key rotation is scheduled.', 'success');
         else if (data.kid !== previousKid) showToast('Client key rotation completed.', 'success');
         else showToast('No rotation was scheduled. Check the service before retrying.');
         unresolvedRotation.current = null;
+        if (data.profile !== 'pq' || data.rotation?.id === rotationOperation.current || data.kid !== previousKid) rotationOperation.current = null;
       }
       return data;
     } catch { if(generation!==keyReadGeneration.current)return null;setKeyChecked(false);return null; }
@@ -163,6 +166,7 @@ export default function SsoSettings() {
     if (isDirty) return;
     setRotating(true);
     const previousKid = config?.client_key?.kid;
+    const operationId = pqKey ? (rotationOperation.current ||= crypto.randomUUID()) : undefined;
     unresolvedRotation.current = null;
     keyReadGeneration.current++;
     const resolveOutcome = async () => {
@@ -172,11 +176,12 @@ export default function SsoSettings() {
       if (!status && unresolvedRotation.current) showToast('Could not confirm rotation. Refresh key status before retrying.');
     };
     try {
-      const { ok, data } = await apiFetch('/api/sso/rotate-client-key', { method: 'POST' });
+      const { ok, data } = await apiFetch('/api/sso/rotate-client-key', { method: 'POST', ...(operationId ? { body: JSON.stringify({ operationId }) } : {}) });
       keyReadGeneration.current++;
       if (ok && validKeyStatus(data)) {
         setConfig(c => ({ ...c, client_key: data }));setOrig(c => ({ ...c, client_key: data }));setKeyChecked(true);
-        showToast(data.state === 'pending' ? 'Client key rotation scheduled.' : 'Client key is active.', 'success');
+        rotationOperation.current = null;
+        showToast(data.profile === 'pq' ? `Client key rotation: ${data.rotation?.phase || 'complete'}.` : data.state === 'pending' ? 'Client key rotation scheduled.' : 'Client key is active.', 'success');
       } else await resolveOutcome(); // GET resolves an ambiguous response; never repeat POST.
     } catch { keyReadGeneration.current++;await resolveOutcome(); }
     finally { setRotating(false); }
@@ -297,10 +302,10 @@ export default function SsoSettings() {
             <label className="vs-label">Current key{config.client_key?.rotated_at ? ` (rotated ${fmtTs(config.client_key.rotated_at)})` : ''}</label>
             <div style={{ display: 'flex', gap: 8 }}>
               <input className="vs-input" readOnly value={config.client_key?.kid || '—'} style={{ fontFamily: 'var(--font-mono, ui-monospace, monospace)', fontSize: 12 }} />
-              <button type="button" className="vs-btn vs-btn-primary" style={{ minWidth: 112, whiteSpace: 'nowrap' }} disabled={rotating || !!pendingKey || !keyChecked || isDirty} onClick={() => guardAction(rotateKey)}>{rotating ? 'Scheduling…' : pendingKey ? 'Scheduled' : 'Rotate'}</button>
+              <button type="button" className="vs-btn vs-btn-primary" style={{ minWidth: 112, whiteSpace: 'nowrap' }} disabled={rotating || !!pendingKey || !keyChecked || isDirty} onClick={() => guardAction(rotateKey)}>{rotating ? 'Scheduling…' : pendingKey ? (pqKey ? pendingKey.phase : 'Scheduled') : rotationOperation.current ? 'Retry same request' : 'Rotate'}</button>
             </div>
             <p className="vs-hint" style={{ marginTop: 8 }}>
-              {pendingKey ? (pendingKey.activate_after
+              {pqKey ? (pendingKey ? `Rotation ${pendingKey.phase}. Activation waits for verified peer readiness; previous public keys remain available for 24 hours.` : 'ML-DSA-65. Rotation waits for verified peer readiness; previous public keys remain available for 24 hours.') : pendingKey ? (pendingKey.activate_after
                 ? `New key published. Eligible to activate after ${fmtTs(pendingKey.activate_after)}.`
                 : 'New key published. Preparing the activation window…')
                 : 'A new key is published at least 5 minutes before it starts signing. The previous key stays available for 24 hours.'}
