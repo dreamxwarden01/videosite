@@ -56,7 +56,7 @@ async function withVideoAttestation(pool, options, work) {
   await db.query("SELECT setting_key FROM site_settings WHERE setting_key IN ('site_name','registration_default_role') LOCK IN SHARE MODE WAIT 3");
   await db.query('SELECT singleton FROM sso_catalog_state WHERE singleton=1 LOCK IN SHARE MODE WAIT 3');
   const before = await inventory(db, c); if (options.expected) c.sameInventory(before, options.expected);
-  const coverage = c.createCoverage(before, options.operationId);
+  const coverage = c.createCoverage(before, options.operationId, 'videosite');
   const guard = () => c.need(active && transaction, 'storage_unavailable');
   const seal = async () => {
    guard(); const [[open]] = await db.query('SELECT @@session.in_transaction AS active'); c.need(open.active === 1, 'storage_unavailable');

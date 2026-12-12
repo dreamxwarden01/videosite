@@ -7,7 +7,7 @@ test('VideoSite full-scope operator attestation never mutates role generations, 
  if (address.protocol !== 'mysql:' || address.hostname !== '127.0.0.1' || !/^\/vs_sso_test_attestation_[a-f0-9]{32}$/.test(address.pathname)) throw Error('Disposable fixture required.');
  const mysql = require('mysql2/promise'), jose = await import('jose'), codec = require('../lib/ssoProtocolV2'), core = await import('../lib/ops/attestation.js');
  const pool = mysql.createPool({ host: address.hostname, port: Number(address.port), user: decodeURIComponent(address.username), password: decodeURIComponent(address.password), database: address.pathname.slice(1), connectionLimit: 6 });
- const issuer = 'https://sso.example.invalid', client = 'fixture-video', operationId = crypto.randomUUID(), epoch = crypto.randomUUID(), ids = Array.from({ length: 101 }, () => crypto.randomUUID()).sort(), denied = ids[99];
+ const issuer = 'https://sso.example.invalid', client = 'videosite', operationId = crypto.randomUUID(), epoch = crypto.randomUUID(), ids = Array.from({ length: 101 }, () => crypto.randomUUID()).sort(), denied = ids[99];
  const rp = await jose.generateKeyPair('ML-DSA-65'), sso = await jose.generateKeyPair('ML-DSA-65');
  const keys = { [issuer]: jose.createLocalJWKSet({ keys: [{ ...await jose.exportJWK(sso.publicKey), kid: 'sso' }] }), [client]: jose.createLocalJWKSet({ keys: [{ ...await jose.exportJWK(rp.publicKey), kid: 'rp' }] }) };
  const runtime = { issuer: client, async signer() { return { kind: 'pq', algorithm: 'ML-DSA-65', kid: 'rp', key: rp.privateKey, permission: { mode: 'pq_only' }, assertCurrent() {} }; },
@@ -68,6 +68,23 @@ test('VideoSite full-scope operator attestation never mutates role generations, 
    await pool.execute('UPDATE sso_role_authority SET effects_pending=1 WHERE subject_id=?', [ids[0]]); const before = await snapshot();
    await assert.rejects(withVideoAttestation(pool, { operationId }, async view => { await view.compare(await signed(view.page(0))); }), code('unsettled_state')); assert.deepEqual(await snapshot(), before);
    await pool.execute('UPDATE sso_role_authority SET effects_pending=0 WHERE subject_id=?', [ids[0]]);
+  });
+  await t.test('a NULL status requires the existing unblocked user, identical role and a strictly newer signed grant', async () => {
+   const compare = revision => withVideoAttestation(pool, { operationId }, async view => {
+    for (let i = 0; i < view.inventory.count; i += 100) await view.compare(await signed(view.page(i), revision));
+   });
+   await pool.execute('UPDATE sso_role_authority SET account_status=NULL WHERE subject_id=?', [ids[0]]);
+   const before = await snapshot();
+   assert.equal((await compare('9')).receipt.count, 101);
+   await assert.rejects(compare('7'), code('missing_lineage'));
+   assert.deepEqual(await snapshot(), before);
+   await pool.execute('UPDATE sso_role_authority SET account_status=NULL WHERE subject_id=?', [ids[100]]);
+   await assert.rejects(compare('9'), code('missing_lineage'));
+   await pool.execute('UPDATE sso_role_authority SET account_status=\'active\' WHERE subject_id=?', [ids[100]]);
+   await pool.execute('UPDATE users SET role_id=1 WHERE user_id=?', [hex(ids[0])]);
+   await assert.rejects(compare('9'), code('missing_lineage'));
+   await pool.execute('UPDATE users SET role_id=2 WHERE user_id=?', [hex(ids[0])]);
+   await pool.execute('UPDATE sso_role_authority SET account_status=\'active\' WHERE subject_id=?', [ids[0]]);
   });
   await t.test('a missing local authority row is never recreated', async () => {
    await pool.execute('DELETE FROM sso_role_authority WHERE subject_id=?', [ids[0]]); const before = await snapshot();
