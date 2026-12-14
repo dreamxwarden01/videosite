@@ -34,14 +34,15 @@ function fixture(t, initial = {}) {
 
 const issuer = webcrypto.subtle.generateKey({ name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048,
     publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' }, false, ['sign', 'verify']);
-async function issue(publicKey, name) {
+async function issue(publicKey, name, server = false) {
     const keys = await issuer;
     const cert = await x509.X509CertificateGenerator.create({ subject: [{ CN: [name] }], issuer: 'CN=RSA test issuer',
         publicKey, signingKey: keys.privateKey, signingAlgorithm: { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
         notBefore: new Date(Date.now() - 60000), notAfter: new Date(Date.now() + 86400000),
         extensions: [new x509.BasicConstraintsExtension(false),
             new x509.KeyUsagesExtension(x509.KeyUsageFlags.digitalSignature, true),
-            new x509.ExtendedKeyUsageExtension([x509.ExtendedKeyUsage.clientAuth])] });
+            new x509.ExtendedKeyUsageExtension([server ? x509.ExtendedKeyUsage.serverAuth : x509.ExtendedKeyUsage.clientAuth]),
+            ...(server ? [new x509.SubjectAlternativeNameExtension([{ type: 'dns', value: name }])] : [])] });
     assert.equal(await cert.verify({ publicKey: keys.publicKey }), true);
     assert.equal(cert.signatureAlgorithm.name, 'RSASSA-PKCS1-v1_5');
     assert.equal(cert.signatureAlgorithm.hash.name, 'SHA-256');
@@ -122,4 +123,120 @@ test('preparing a new CSR preserves an existing disabled enforcement setting and
     assert.ok(settings.get('mtls_private_key') === legacy.key && settings.get('mtls_cert') === legacy.cert);
     assert.equal(settings.get('mtls_enforce'), 'false');
     assert.equal(await service.outboundIdentity(), null);
+});
+
+test('status defaults off and retains the saved opt-out control when active material is broken', async t => {
+    const { service, settings } = fixture(t);
+    assert.deepEqual(await service.getStatus(), { state: 'not_configured', enforce: false, pending: false });
+    assert.equal(await service.outboundIdentity(), null);
+    const legacy = await legacyIdentity();
+    for (const [cert, key] of [[null, null], ['damaged', legacy.key], [legacy.cert, 'damaged']]) {
+        settings.set('mtls_enforce', 'true');
+        settings.set('mtls_cert', cert);
+        settings.set('mtls_private_key', key);
+        const status = await service.getStatus();
+        assert.deepEqual(Object.keys(status).sort(), ['enforce', 'state']);
+        assert.equal(status.state, 'unavailable');
+        assert.equal(status.enforce, true);
+        await assert.rejects(service.outboundIdentity(), /client_identity_unavailable/);
+        assert.equal((await service.setEnforce(false)).ok, true);
+        assert.equal((await service.getStatus()).enforce, false);
+        assert.equal(await service.outboundIdentity(), null);
+        assert.equal((await service.setEnforce(true)).ok, false);
+        assert.ok(settings.get('mtls_cert') === cert && settings.get('mtls_private_key') === key);
+    }
+});
+
+test('an enabled broken identity cannot become an HTTPS-only request', async t => {
+    const { service, settings } = fixture(t, { mtls_enforce: 'true' });
+    await assert.rejects(service.outboundIdentity(), /client_identity_unavailable/);
+    const legacy = await legacyIdentity();
+    settings.set('mtls_cert', legacy.cert);
+    settings.set('mtls_private_key', (await legacyIdentity()).key);
+    await assert.rejects(service.outboundIdentity(), /client_identity_unavailable/);
+    settings.set('mtls_private_key', legacy.key);
+    const cert = new X509Certificate(legacy.cert);
+    const now = t.mock.method(Date, 'now', () => Date.parse(cert.validFrom) - 1);
+    await assert.rejects(service.outboundIdentity(), /client_identity_unavailable/);
+    now.mock.mockImplementation(() => Date.parse(cert.validTo));
+    const expired = await service.getStatus();
+    assert.equal(expired.expired, true);
+    assert.equal(expired.enforce, true);
+    await assert.rejects(service.outboundIdentity(), /client_identity_unavailable/);
+    settings.set('mtls_enforce', 'unexpected');
+    await assert.rejects(service.outboundIdentity(), /client_identity_unavailable/);
+});
+
+test('runtime, operator and attestation follow mTLS over trusted HTTPS with local DNS', async t => {
+    const dns = require('node:dns'), tls = require('node:tls'), https = require('node:https');
+    const { once } = require('node:events'), { createCipheriv, randomBytes, KeyObject } = require('node:crypto');
+    const { operatorTls } = require('../lib/operatorTls');
+    const { lazyOperatorTransport } = require('../lib/pqc/operatorTransport.js');
+    const { operatorTransport } = require('../lib/ops/attestationRuntime.js');
+    const { settings } = fixture(t);
+    const { s2sFetch } = require('../services/s2sFetch');
+    t.after(() => { delete require.cache[require.resolve('../services/s2sFetch')]; });
+
+    const host = 'sso.local.invalid', keys = await issuer;
+    const ca = (await x509.X509CertificateGenerator.createSelfSigned({
+        name: 'CN=RSA test issuer', keys, signingAlgorithm: { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+        notBefore: new Date(Date.now() - 60000), notAfter: new Date(Date.now() + 86400000),
+        extensions: [new x509.BasicConstraintsExtension(true, undefined, true)],
+    })).toString('pem');
+    const endpoint = await webcrypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-384' }, true, ['sign', 'verify']);
+    const received = [];
+    const key = KeyObject.from(endpoint.privateKey).export({ format: 'pem', type: 'pkcs8' });
+    const server = https.createServer({ ca, key, cert: await issue(endpoint.publicKey, host, true),
+        requestCert: true, rejectUnauthorized: false }, (req, res) => {
+        received.push(req.socket.authorized);
+        req.resume();
+        res.end('ok');
+    });
+    t.after(() => { server.closeAllConnections(); server.close(); });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    t.mock.method(dns, 'lookup', (name, options, done) => {
+        assert.ok(name === host || name === 'wrong.local.invalid');
+        if (options.all) done(null, [{ address: '127.0.0.1', family: 4 }]);
+        else done(null, '127.0.0.1', 4);
+    });
+    const saved = tls.getCACertificates();
+    tls.setDefaultCACertificates([ca]);
+    t.after(() => tls.setDefaultCACertificates(saved));
+    const origin = 'https://' + host + ':' + server.address().port, route = origin + '/pq-directory/v1/challenge';
+    const request = { method: 'POST', body: 'probe', headers: { 'content-type': 'application/jose' }, redirect: 'manual' };
+    await assert.rejects(s2sFetch(route.replace(host, 'wrong.local.invalid'), request),
+        error => error.cause?.code === 'ERR_TLS_CERT_ALTNAME_INVALID');
+
+    const kek = randomBytes(32), iv = randomBytes(16), client = await legacyIdentity();
+    const cipher = createCipheriv('aes-256-gcm', kek, iv);
+    const encrypted = Buffer.concat([cipher.update(client.key), cipher.final()]);
+    const sealed = ['enc', 'v1', iv.toString('hex'), cipher.getAuthTag().toString('hex'), encrypted.toString('hex')].join(':');
+    const run = async data => {
+        const load = () => operatorTls(data, kek, [origin]);
+        const operator = lazyOperatorTransport(load);
+        const identity = load();
+        let attestation;
+        try {
+            attestation = operatorTransport(identity.origins, identity.cert, identity.key, identity.mtls);
+            identity.dispose();
+            for (const send of [s2sFetch, operator.request, attestation.request])
+                assert.equal(await (await send(route, request)).text(), 'ok');
+        } finally {
+            identity.dispose();
+            await Promise.all([operator.close(), attestation?.close()]);
+        }
+    };
+    await run({});
+    settings.set('mtls_enforce', 'true');
+    settings.set('mtls_cert', client.cert);
+    settings.set('mtls_private_key', client.key);
+    await run({ mtls_enforce: 'true', mtls_cert: client.cert, mtls_private_key: sealed });
+    settings.set('mtls_private_key', 'invalid');
+    await assert.rejects(s2sFetch(route, request), /client_identity_unavailable/);
+    assert.throws(() => operatorTls({ mtls_enforce: 'true' }, kek, [origin]));
+    assert.throws(() => operatorTls({ mtls_enforce: 'true', mtls_cert: client.cert, mtls_private_key: sealed }, randomBytes(32), [origin]));
+    settings.set('mtls_enforce', 'false');
+    await run({ mtls_enforce: 'false', mtls_private_key: 'invalid' });
+    assert.deepEqual(received, [false, false, false, true, true, true, false, false, false]);
 });

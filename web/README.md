@@ -214,28 +214,27 @@ Ed25519 key.
    pending CSR. An unrelated database or an incomplete schema without a
    matching binding stops setup. Inspect the failed initialization before
    retrying on a separate empty schema.
-4. Have the intended mTLS CA sign the CSR. Feed the public certificate or
-   chain on stdin to `node scripts/pq-install.js certificate`. The pending
-   private key stays encrypted on the server.
+4. **Optional mTLS**. If the deployment uses client certificates, have the
+   intended CA sign the CSR and feed the certificate or chain on stdin to
+   `node scripts/pq-install.js certificate`. Import enables mTLS. For standard
+   HTTPS, skip this command. A successful install removes the unused CSR
+   and encrypted pending key. A failed attempt keeps them for retry.
 5. Start `node scripts/pq-install.js directory` on the configured Web port.
    Only local health and approved PQ directory routes are served. Keep the
    listener up through the following steps.
 
    - In DreamSSO Admin, register the client ID, HTTPS hostname, callback
      `/auth/callback` and events path `/backchannel/events`. Fetch the site's
-     **directory root JWKS** at `/pq-directory/v2/jwks` or paste its public
-     ML-DSA-87 root JWK. Use the public key inside the anchor returned by
-     `provision-prepare`. Never paste the private store or any private key.
-     Confirm the application, origin and fingerprint before pinning the root.
-   - A newly pinned app can appear under **Pending registration**. This does
-     not grant sign-in. With the VideoSite directory listener still running,
-     use the VideoSite operator inside its container to run `rotation-start`,
-     then `rotation-advance` until completion. Verify both staged and active
+     **directory root JWKS** at `/pq-directory/v2/jwks` or paste the public
+     ML-DSA-87 root from the `provision-prepare` anchor. Paste also works
+     offline, before starting the directory listener. Never paste the private
+     store or any private key. Confirm the application, origin and fingerprint.
+   - Once both services can reach each other, leave the listener running.
+     Run `rotation-start` with the VideoSite operator in its container,
+     then `rotation-advance` until completion. Verify staged and active
      acknowledgements and run the operator canary. Retry an interrupted
-     operation with its existing UUID.
-   - Return to the same pending client in DreamSSO. Check readiness and finish
-     registration. Do not provision a second root. Confirm the SSO has enabled
-     the registration and can accept signed v2 role events before continuing.
+     operation with its existing UUID. DreamSSO verifies the signed exchange
+     automatically. Manual refresh is optional.
 6. Run `node scripts/pq-install.js finish` in the same container while the
    VideoSite admission remains at `attest`. It requires both policy floors
    at `pq_only`, active signing and a verified v2 completion receipt for
@@ -254,8 +253,9 @@ signing key rotations do not change the binding. Native instances advertise
 `/pq-directory/v1/jwks` and return 404 for the legacy key URL. Migrated
 instances retain their compatibility endpoint.
 
-The fresh install regression runs in `npm run test:sso-roles:db` using an
-isolated database and generated test certificates. The browser wizard stays
+The fresh install regression runs in `npm run test:sso-roles:db` using
+separate disposable databases for HTTPS and mTLS. `npm run test:mtls` also
+exercises both modes over loopback with generated test certificates. The browser wizard stays
 closed throughout the required PQ profile.
 
 ## Deploy
@@ -317,8 +317,15 @@ browser authentication. Keep these paths distinct.
 | POST `/pq-directory/v1/challenge` | Original JSON challenges and authenticated per-client challenges with content type `application/jose`. |
 | POST `/pq-directory/v1/readiness` | Signed readiness requests and replies. |
 
-Allow the existing mTLS path to carry both challenge formats. Preserve the
-content type and request body. A browser challenge or redirect cannot complete
+Use the registered HTTPS hostnames. Local DNS may resolve them to private
+addresses. The TLS certificate must still match the hostname and chain to a
+trusted CA. Directory requests, operator commands and attestation follow the
+existing **Enable mTLS** setting. With mTLS enabled, a missing, mismatched or
+expired client identity blocks requests. No certificate-free retry is sent.
+Both modes require the signed protocol for business traffic.
+
+Allow both challenge formats through the edge. Preserve the content type
+and request body. A browser challenge or redirect cannot complete
 a directory exchange. The v2 wire format retains the protected POST paths.
 Each authorized peer receives its own policy. Once a verified per-client
 directory has been accepted, that relationship cannot fall back to the

@@ -101,7 +101,7 @@ async function verifyAndPublish({ pqInstall = false } = {}) {
             body: new URLSearchParams({ event_token: token }),
             signal: AbortSignal.timeout(TIMEOUT_MS),
             ...(protocol === 2 ? { redirect: 'manual' } : {}),
-        }, pqInstall);
+        });
     } catch (e) {
         // Never reached the SSO at all — DNS, TLS, firewall, or (once the edge
         // enforces mTLS) a client certificate the edge refused.

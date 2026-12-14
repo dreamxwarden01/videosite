@@ -7,21 +7,22 @@ import { readMigrationAdmission } from '../pqc/migrationAdmission.js';
 import { stopStateWriters } from '../pqc/stateFile.js';
 import { requiredSigningPurposes } from '../pqc/serviceProfile.js';
 import { need, hash } from './attestation.js';
-/** Existing mTLS identity, fixed pinned origins/routes and no cache/DB writes. */
-export function operatorTransport(origins, cert, key) {
-    const ownedCert = Buffer.from(cert), ownedKey = Buffer.from(key);
+/** Configured HTTPS transport, fixed pinned origins/routes and no cache/DB writes. */
+export function operatorTransport(origins, cert, key, mtls = true) {
+    need(mtls === true || (mtls === false && cert === undefined && key === undefined), 'policy_unavailable');
+    const ownedCert = mtls ? Buffer.from(cert) : undefined, ownedKey = mtls ? Buffer.from(key) : undefined;
     try {
-        const leaf = new X509Certificate(ownedCert), privateKey = createPrivateKey(ownedKey);
-        need(leaf.checkPrivateKey(privateKey), 'policy_unavailable');
+        const leaf = mtls ? new X509Certificate(ownedCert) : null;
+        if (mtls) need(leaf.checkPrivateKey(createPrivateKey(ownedKey)), 'policy_unavailable');
         const routes = new Map();
         for (const origin of origins) {
             need(new URL(origin).origin === origin && origin.startsWith('https://'), 'invalid_request');
             for (const [path, type] of [['/pq-directory/v1/challenge', 'application/json'], ['/pq-directory/v1/readiness', 'application/jose'], ['/backchannel/access-state/v2', 'application/jwt']])
                 routes.set(origin + path, type);
         }
-        const dispatcher = new Agent({ connections: 3, headersTimeout: 5000, bodyTimeout: 5000, maxResponseSize: 262144, connect: { cert: ownedCert, key: ownedKey, minVersion: 'TLSv1.2', rejectUnauthorized: true, timeout: 5000 } });
+        const dispatcher = new Agent({ connections: 3, headersTimeout: 5000, bodyTimeout: 5000, maxResponseSize: 262144, connect: { ...(mtls ? { cert: ownedCert, key: ownedKey } : {}), minVersion: 'TLSv1.2', rejectUnauthorized: true, timeout: 5000 } });
         return { async request(url, init) {
-                need(process.env.NODE_TLS_REJECT_UNAUTHORIZED !== '0' && Date.now() >= Date.parse(leaf.validFrom) && Date.now() < Date.parse(leaf.validTo), 'policy_unavailable');
+                need(process.env.NODE_TLS_REJECT_UNAUTHORIZED !== '0' && (!mtls || (Date.now() >= Date.parse(leaf.validFrom) && Date.now() < Date.parse(leaf.validTo))), 'policy_unavailable');
                 const type = routes.get(url), headers = new Headers(init.headers);
                 // Scoped peers sign their nonce challenge on the same ingress path.
                 const signedChallenge = type === 'application/json' && url.endsWith('/pq-directory/v1/challenge') &&
@@ -35,13 +36,13 @@ export function operatorTransport(origins, cert, key) {
                 await dispatcher.close();
             }
             finally {
-                ownedCert.fill(0);
-                ownedKey.fill(0);
+                ownedCert?.fill(0);
+                ownedKey?.fill(0);
             } } };
     }
     catch (error) {
-        ownedCert.fill(0);
-        ownedKey.fill(0);
+        ownedCert?.fill(0);
+        ownedKey?.fill(0);
         throw error;
     }
 }

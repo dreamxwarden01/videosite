@@ -232,9 +232,11 @@ export default function SsoSettings() {
   };
 
   const expired = mtls?.state === 'configured' && mtls.expired;
+  const unavailable = mtls?.state === 'unavailable';
   // vs- pill tones: g green, y yellow, r red, n neutral.
   const pill = !mtls ? { c: 'n', t: '…' }
     : mtls.state === 'not_configured' ? { c: 'n', t: 'Not configured' }
+    : unavailable ? { c: 'r', t: 'Unavailable' }
     : expired ? { c: 'r', t: 'Expired' }
     : mtls.enforce ? { c: 'g', t: 'Enabled' } : { c: 'y', t: 'Disabled' };
 
@@ -352,35 +354,42 @@ export default function SsoSettings() {
         <span className={'vs-st-pill ' + pill.c}>{pill.t}</span>
       </div>
       <p className="vs-set-sub">
-        A client certificate authenticates <b>all</b> of videosite’s server-to-server calls at the Cloudflare edge — the SSO back-channel, the email/worker routes, and anything added later.
+        Enable mTLS if your SSO endpoint requires a client certificate. HTTPS and signature checks remain in place with either setting.
       </p>
       {!mtls ? <p className="vs-hint">Loading…</p>
         : mtls.state === 'not_configured' ? (
           <button className="vs-btn vs-btn-primary" onClick={() => guardAction(openSetup)}>Set up mTLS</button>
         ) : (
           <>
-            <div className="vs-st-tbl" style={{ maxWidth: 560, marginBottom: 16 }}>
-              {[['Common name', mtls.cn || '—'], ['Issuer', mtls.issuer || '—'], ['Not valid before', fmtTs(mtls.not_before)], ['Not valid after', fmtTs(mtls.not_after)]].map(([k, v], i) => (
-                <div className="vs-st-tr" key={k} style={i === 0 ? { borderTop: 'none' } : undefined}>
-                  <span style={{ flex: '0 0 150px', color: '#6b7280' }}>{k}</span>
-                  <span style={{ flex: 1, minWidth: 0, color: (k === 'Not valid after' && expired) ? '#c5221f' : undefined }}>{v}</span>
-                </div>
-              ))}
-            </div>
-            {expired && <div className="vs-warn">This certificate has expired. Renew it (the private key is kept) to re-enable mTLS.</div>}
+            {unavailable ? (
+              <div className="vs-warn" role="alert">
+                The client certificate or its private key is missing or invalid.
+                {mtls.enforce ? ' SSO requests are blocked. Turn off mTLS to use HTTPS without a client certificate.' : ' Reset the certificate to set up mTLS again.'}
+              </div>
+            ) : (
+              <div className="vs-st-tbl" style={{ maxWidth: 560, marginBottom: 16 }}>
+                {[['Common name', mtls.cn || '—'], ['Issuer', mtls.issuer || '—'], ['Not valid before', fmtTs(mtls.not_before)], ['Not valid after', fmtTs(mtls.not_after)]].map(([k, v], i) => (
+                  <div className="vs-st-tr" key={k} style={i === 0 ? { borderTop: 'none' } : undefined}>
+                    <span style={{ flex: '0 0 150px', color: '#6b7280' }}>{k}</span>
+                    <span style={{ flex: 1, minWidth: 0, color: (k === 'Not valid after' && expired) ? '#c5221f' : undefined }}>{v}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+            {expired && <div className="vs-warn">This certificate has expired. {mtls.enforce ? 'SSO requests are blocked until you renew it or turn off mTLS.' : 'Renew it to enable mTLS.'}</div>}
             <div style={{ marginBottom: 16 }}>
               <div className="vs-switch-inline">
                 <span className="vs-label" style={{ margin: 0 }}>Enable mTLS</span>
                 <label className="vs-switch">
-                  <input type="checkbox" checked={enforcePending} disabled={expired || savingEnforce}
+                  <input type="checkbox" aria-label="Enable mTLS" checked={enforcePending} disabled={((expired || unavailable) && !mtls.enforce) || savingEnforce}
                     onChange={(e) => { const v = e.target.checked; guardAction(() => toggleEnforce(v)); }} />
                   <span className="vs-switch-slider" />
                 </label>
               </div>
-              <p className="vs-hint">Present the client certificate on all S2S calls. Applies immediately.</p>
+              <p className="vs-hint">Present the client certificate on server requests to SSO. Applies immediately.</p>
             </div>
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-              <button className={'vs-btn' + (expired ? ' vs-btn-primary' : '')} onClick={() => guardAction(openRenew)}>Renew certificate</button>
+              {!unavailable && <button className={'vs-btn' + (expired ? ' vs-btn-primary' : '')} onClick={() => guardAction(openRenew)}>Renew certificate</button>}
               <button className="vs-btn vs-btn-danger" onClick={() => guardAction(() => setModal('reset'))}>Reset certificate</button>
             </div>
           </>

@@ -95,34 +95,42 @@ test('attestation accepts bounded signed challenges while keeping the pinned rou
     } finally {await transport.close();}
 });
 
-test('directory calls retain their exact challenge body and never send an unsigned transport retry', async () => {
+test('directory calls preserve signed challenges in both modes and never retry broken mTLS without a certificate', async () => {
     const calls=[];
     let identity=null,closed=0;
+    const process={env:{}};
     const module={exports:{}};
     const source=readFileSync(require.resolve('../services/s2sFetch.js'),'utf8');
     runInNewContext(source,{
         require(name) {
-            if (name==='./mtlsService') return {outboundIdentity:async()=>identity};
+            if (name==='./mtlsService') return {outboundIdentity:async()=>{if(identity instanceof Error)throw identity;return identity;}};
             if (name==='undici') return {
                 Agent:class { async close(){closed++;} },
                 fetch:async(url,init)=>{calls.push({url,init});return new Response('reply');},
             };
             assert.fail('Unexpected dependency');
         },
-        module, Response, fetch:()=>assert.fail('No plaintext or unauthenticated retry'),
+        module, process, Response, fetch:async(url,init)=>{calls.push({url,init});return new Response('reply');},
     });
-    const send=body=>module.exports.s2sFetch(issuer+challenge,{...post(body,'application/jose'),redirect:'manual',credentials:'omit'},true);
-    await assert.rejects(send('test'),/client_identity_unavailable/);
+    const send=body=>module.exports.s2sFetch(issuer+challenge,{...post(body,'application/jose'),redirect:'manual',credentials:'omit'});
     identity={cert:'synthetic',key:'synthetic'};
     const signed='header.payload.signature';
     const response=await send(signed);
     assert.equal(await response.text(),'reply');
-    identity=null;
+    identity=Error('client_identity_unavailable');
     await assert.rejects(send(signed),/client_identity_unavailable/);
     assert.equal(calls.length,1);
     assert.equal(calls[0].init.headers['Content-Type'],'application/jose');
     assert.equal(calls[0].init.body,signed);
     assert.equal(calls[0].init.redirect,'manual');
     assert.equal(calls[0].init.credentials,'omit');
+    assert.ok(calls[0].init.dispatcher);
+    identity=null;
+    await send(signed);
+    assert.equal(calls[1].init.dispatcher,undefined);
+    assert.equal(calls[1].init.body,signed);
     assert.equal(closed,1);
+    process.env.NODE_TLS_REJECT_UNAUTHORIZED='0';
+    await assert.rejects(send(signed),/trusted_tls_required/);
+    assert.equal(calls.length,2);
 });

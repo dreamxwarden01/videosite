@@ -1,6 +1,6 @@
 'use strict';
 const mysql = require('mysql2/promise');
-const { createDecipheriv } = require('node:crypto');
+const { operatorTls } = require('../lib/operatorTls');
 const { withVideoAttestation } = require('./authorityAttestation');
 /** Separate SELECT-only operator composition, without normal cache/startup. */
 async function createVideoAttestationEnvironment(init) {
@@ -27,12 +27,11 @@ async function createVideoAttestationEnvironment(init) {
   const redirect = settings.site_hostname ? pick('site_protocol', 'https') + '://' + settings.site_hostname + '/auth/callback' : e.OIDC_REDIRECT_URI;
   const parsed = new URL(redirect);
   need(peer === e.SSO_ISSUER && issuer === (e.OIDC_CLIENT_ID || 'videosite') && parsed.origin === new URL(e.OIDC_REDIRECT_URI).origin && parsed.pathname === '/auth/callback' && !parsed.username && !parsed.password && !parsed.search && !parsed.hash, 'scope_mismatch');
-  need(settings.mtls_enforce === 'true' && settings.mtls_cert && typeof settings.mtls_private_key === 'string', 'policy_unavailable');
-  const encoded = /^enc:v1:([a-f0-9]{32}):([a-f0-9]{32}):([a-f0-9]+)$/.exec(settings.mtls_private_key);
-  need(encoded && encoded[3].length <= 32768 && encoded[3].length % 2 === 0, 'policy_unavailable');
-  const dec = createDecipheriv('aes-256-gcm', key, Buffer.from(encoded[1], 'hex')); dec.setAuthTag(Buffer.from(encoded[2], 'hex'));
-  const secret = Buffer.concat([dec.update(Buffer.from(encoded[3], 'hex')), dec.final()]);
-  try { const paths = config.configuredTrustPaths(e); need(paths, 'policy_unavailable'); const pin = config.loadRuntimeTrustConfig(paths.file); transport = operatorTransport(pin.peers.map(row => row.origin), settings.mtls_cert, secret); } finally { secret.fill(0); }
+  const paths = config.configuredTrustPaths(e); need(paths, 'policy_unavailable');
+  const pin = config.loadRuntimeTrustConfig(paths.file);
+  const tls = operatorTls(settings, key, pin.peers.map(row => row.origin));
+  try { transport = operatorTransport(tls.origins, tls.cert, tls.key, tls.mtls); }
+  finally { tls.dispose(); }
   pq = await operatorRuntime('videosite', init, key, transport.request, { issuer, origin: parsed.origin });
   const proofs = createProofs({ operationId: init.operationId, startedAt: init.startedAt, ssoIssuer: peer, runtime: pq.runtime, codec });
   return { identity: p, proofs, assertLive: pq.assertLive, scope: work => withVideoAttestation(pool, { operationId: init.operationId }, work),

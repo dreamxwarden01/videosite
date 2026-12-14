@@ -8,7 +8,7 @@
 // (settingsEncryption); the cert is public (plain setting).
 require('reflect-metadata'); // @peculiar/x509 (CJS) needs the polyfill loaded first
 const x509 = require('@peculiar/x509');
-const { webcrypto, X509Certificate, createPublicKey, randomBytes } = require('crypto');
+const { webcrypto, X509Certificate, createPublicKey, createPrivateKey, randomBytes } = require('crypto');
 const { getSecretSetting, setSecretSetting } = require('./settingsEncryption');
 const { getSetting } = require('./cache/settingsCache');
 const { setSetting } = require('./tokenService');
@@ -47,14 +47,14 @@ const PEM_CERT_RE = /-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE----
 
 function certInfo(certPem) {
   // The stored value may be a chain (normalized leaf-first) — describe the leaf.
-  const c = new X509Certificate((certPem.match(PEM_CERT_RE) || [certPem])[0]);
+  const c = certPem instanceof X509Certificate ? certPem : new X509Certificate(certPem);
   return {
     cn: (c.subject.match(/CN=(.+)/) || [])[1]?.trim() || null,
     issuer: (c.issuer.match(/CN=(.+)/) || [])[1]?.trim() || c.issuer.replace(/\n/g, ', ') || null,
     // ISO UTC — the client renders local time
     not_before: new Date(c.validFrom).toISOString(),
     not_after: new Date(c.validTo).toISOString(),
-    expired: new Date(c.validTo) < new Date(),
+    expired: Date.parse(c.validTo) <= Date.now(),
   };
 }
 
@@ -90,13 +90,28 @@ function validateCertAgainstKey(certPem, keyPem) {
   return { ok: true, chain };
 }
 
+// Share the active identity check between the settings card and outbound
+// requests. The card serializes only public leaf metadata and the saved switch.
+async function activeIdentity(cert) {
+  const leaf = new X509Certificate(cert);
+  const key = await getSecretSetting(K.activeKey, null);
+  if (!leaf.checkPrivateKey(createPrivateKey(key)) || !(Date.now() >= Date.parse(leaf.validFrom)))
+    throw Error('client_identity_unavailable');
+  return { leaf, key };
+}
+
 async function getStatus() {
-  const cert = await getSetting(K.cert, null);
-  const pending = !!(await getSecretSetting(K.pendingKey, null));
-  if (!cert) return { state: 'not_configured', enforce: false, pending };
-  const info = certInfo(cert);
   const enforce = (await getSetting(K.enforce, 'false')) === 'true';
-  return { state: 'configured', enforce: enforce && !info.expired, ...info };
+  const cert = await getSetting(K.cert, null);
+  if (!cert && !enforce && !await getSetting(K.activeKey, null))
+    return { state: 'not_configured', enforce, pending: !!(await getSetting(K.pendingKey, null)) };
+  try {
+    const { leaf } = await activeIdentity(cert);
+    return { state: 'configured', enforce, ...certInfo(leaf) };
+  } catch {
+    // An invalid certificate or unreadable key must not hide the opt-out.
+    return { state: 'unavailable', enforce };
+  }
 }
 
 // Step 1: generate a key (kept) + CSR (shown). Auto-names the CN if blank.
@@ -131,17 +146,16 @@ async function installCert(certPem) {
   await setSetting(K.cn, info.cn || '');
   // Auto-enable enforcement on EVERY valid install — setup or renew (product
   // decision: a new cryptographically valid cert should be immediately active).
-  // validateCertAgainstKey already proved key-match + not-expired; getStatus/
-  // outboundIdentity still mask it off if the cert later expires.
+  // Expiry blocks requests until renewal or explicit opt-out.
   await setSetting(K.enforce, 'true');
   return { ok: true, ...info };
 }
 
 async function setEnforce(enabled) {
   if (enabled) {
-    const cert = await getSetting(K.cert, null);
-    if (!cert) return { ok: false, reason: 'not_configured' };
-    if (certInfo(cert).expired) return { ok: false, reason: 'expired' };
+    const status = await getStatus();
+    if (status.state !== 'configured') return { ok: false, reason: status.state };
+    if (status.expired) return { ok: false, reason: 'expired' };
   }
   await setSetting(K.enforce, enabled ? 'true' : 'false');
   return { ok: true };
@@ -153,14 +167,18 @@ async function reset() {
   return { ok: true };
 }
 
-// Material for the outbound S2S dispatcher (s2sFetch): null unless enforcement
-// is on and a live cert + key are present.
+// A broken enabled identity must never silently turn into an HTTPS-only call.
 async function outboundIdentity() {
-  if ((await getSetting(K.enforce, 'false')) !== 'true') return null;
-  const cert = await getSetting(K.cert, null);
-  const key = await getSecretSetting(K.activeKey, null);
-  if (!cert || !key || certInfo(cert).expired) return null;
-  return { cert, key };
+  const mode = await getSetting(K.enforce, 'false');
+  if (mode === 'false') return null;
+  if (mode === 'true') {
+    const cert = await getSetting(K.cert, null);
+    try {
+      const { leaf, key } = await activeIdentity(cert);
+      if (Date.now() < Date.parse(leaf.validTo)) return { cert, key };
+    } catch { /* Reject malformed or missing material without logging it. */ }
+  }
+  throw Error('client_identity_unavailable');
 }
 
 // First-run operator commands commit these rows atomically with the install

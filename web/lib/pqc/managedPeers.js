@@ -141,7 +141,7 @@ export class ManagedPeers {
         this.#tail = task.then(() => { }, () => { });
         return task;
     }
-    async approve(input, approvedBy, observed, assertCurrent) {
+    async approve(input, approvedBy, assertCurrent) {
         const pin = validatePin(input);
         return this.#serial(async () => {
             this.scan();
@@ -152,8 +152,7 @@ export class ManagedPeers {
             }
             this.#unique(pin);
             await assertCurrent();
-            requirePqc(observed.revision !== '0', 'managed_floor_missing');
-            return this.#store({ pin, actor: actor(approvedBy), createdAt: Date.now(), suspendedBy: null, retiredBy: null, retiredAt: null, floor: observed,
+            return this.#store({ pin, actor: actor(approvedBy), createdAt: Date.now(), suspendedBy: null, retiredBy: null, retiredAt: null, floor: initialFloor(pin, this.#identity.issuer),
                 signingKid: null, acceptance: null, staged: null }, null);
         });
     }
@@ -174,7 +173,7 @@ export class ManagedPeers {
             if (authorize)
                 await authorize();
             const old = this.active(id), row = old.value, b = proof.binding;
-            requirePqc(!row.suspendedBy || change === 'resume', 'managed_suspended');
+            requirePqc(!row.suspendedBy, 'managed_suspended');
             requireFreshVerifiedReadinessProof(proof);
             check();
             requirePqc(proof.version === 2 && b.issuer === this.#identity.issuer && b.peer === id &&
@@ -201,6 +200,15 @@ export class ManagedPeers {
             if (previous.value.signingKid === null && (by === null || previous.value.suspendedBy))
                 return;
             await this.#store({ ...previous.value, suspendedBy: by === null ? null : actor(by), signingKid: null, staged: null }, previous);
+        });
+    }
+    async resume(id, assertCurrent) {
+        return this.#serial(async () => {
+            const previous = this.active(id);
+            await assertCurrent();
+            // Restoring registration never restores an old issuance decision.
+            if (previous.value.suspendedBy || previous.value.signingKid)
+                await this.#store({ ...previous.value, suspendedBy: null, signingKid: null, staged: null }, previous);
         });
     }
     async retire(id, by) {

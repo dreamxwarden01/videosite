@@ -7,11 +7,10 @@ const { configuredTrustPaths, loadRuntimeTrustConfig } = require('../lib/pqc/run
 const { canonicalDigest } = require('../lib/pqc/canonical.js');
 const { readOperatorInput } = require('../lib/pqc/operatorMain.js');
 const { createPqBootstrap } = require('../services/pqRuntime');
-const { s2sFetch } = require('../services/s2sFetch');
 const { closePool } = require('../config/database');
 const redis = require('../services/redis');
 const oidc = require('../lib/oidc');
-const { installationPlan, requirePolicy, prepare, certificate, readPending, requireCertificate,
+const { installationPlan, requirePolicy, prepare, certificate, readPending, checkConfiguredTransport,
     finish, withDatabase } = require('../services/pqInstall');
 
 async function probe() {
@@ -64,7 +63,6 @@ async function main() {
     const plan = installationPlan(env, pins);
     let runtime;
     const bootstrap = createPqBootstrap({
-        transport: (url, init) => s2sFetch(url, init, true),
         installCrypto: (active, expected) => { oidc.installPqRuntime(active, expected); runtime = active; },
     });
     try {
@@ -76,7 +74,7 @@ async function main() {
             assertHeld();
             if (command === 'prepare') return prepare(db, plan, assertHeld, probe);
             if (command === 'certificate') return certificate(db, plan, assertHeld, pem);
-            requireCertificate(await readPending(db, plan));
+            checkConfiguredTransport(await readPending(db, plan));
             await redis.connect();
             await require('../services/cache/settingsCache').invalidate();
             await oidc.loadConfig({ strict: true });

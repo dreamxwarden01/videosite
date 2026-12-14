@@ -92,7 +92,7 @@ async function prepare(db, plan, assertHeld, probe) {
     await transaction(db, async () => {
         assertHeld();
         await put(db, { ...plan.settings, pq_install_binding: plan.binding, pq_install_identity: plan.identity, pq_install_csr: request.csr,
-            mtls_pending_key: request.sealedKey });
+            mtls_enforce: 'false', mtls_pending_key: request.sealedKey });
         assertHeld();
     });
     return { csr: request.csr };
@@ -111,7 +111,9 @@ async function certificate(db, plan, assertHeld, pem) {
     });
 }
 
-function requireCertificate(state) {
+function checkConfiguredTransport(state) {
+    // Older pending installs did not write the default until certificate import.
+    if (state.mtls_enforce === 'false' || !Object.hasOwn(state, 'mtls_enforce')) return;
     check(state.mtls_enforce === 'true' && !state.mtls_pending_key && state.mtls_cert && state.mtls_private_key,
         'certificate_required');
     checkInstallCertificate(state.mtls_cert, state.mtls_private_key);
@@ -119,15 +121,17 @@ function requireCertificate(state) {
 
 async function finish({ db, plan, runtime, assertHeld, publish }) {
     assertHeld();
-    requireCertificate(await readPending(db, plan));
+    checkConfiguredTransport(await readPending(db, plan));
     await requirePolicy(runtime, plan.peer, true);
     assertHeld();
     const receipt = await publish();
     check(receipt.ok === true, 'role_sync_unconfirmed');
     return transaction(db, async () => {
-        requireCertificate(await readPending(db, plan, true));
+        checkConfiguredTransport(await readPending(db, plan, true));
         await requirePolicy(runtime, plan.peer, true);
         assertHeld();
+        // Drop an unused setup CSR and its encrypted key only on a successful seal.
+        await db.execute("DELETE FROM site_settings WHERE setting_key IN ('mtls_pending_key','pq_install_csr')");
         // The normal server still needs the independent release admission.
         await db.execute("INSERT INTO site_settings (setting_key, setting_value) VALUES ('installed','true')");
         assertHeld();
@@ -153,4 +157,4 @@ async function withDatabase(env, work) {
     }
 }
 
-module.exports = { installationPlan, requirePolicy, prepare, certificate, readPending, requireCertificate, finish, withDatabase };
+module.exports = { installationPlan, requirePolicy, prepare, certificate, readPending, checkConfiguredTransport, finish, withDatabase };
