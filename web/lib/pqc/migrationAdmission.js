@@ -3,7 +3,7 @@ import path from 'node:path';
 import { canonicalJson } from './canonical.js';
 const DEFAULT_FILE = '/pq-migration/admission.json';
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
-const BASE = new Set(['GET /healthz', 'GET /readyz', 'POST /pq-directory/v1/challenge', 'POST /pq-directory/v1/readiness', 'GET /pq-directory/v1/jwks']);
+const BASE = new Set(['GET /healthz', 'GET /readyz', 'POST /pq-directory/v1/challenge', 'POST /pq-directory/v1/readiness', 'GET /pq-directory/v1/jwks', 'GET /pq-directory/v2/jwks']);
 const DRAIN = { sso: ['GET /jwks', 'POST /backchannel/events', 'GET /backchannel/access-state', 'POST /backchannel/access-state/v2'], account: ['GET /.well-known/jwks.json', 'POST /backchannel/events'], videosite: ['GET /.well-known/jwks.json', 'POST /backchannel/events'], dreamproxy: ['GET /api/sso/jwks', 'POST /api/sso/events'] };
 function need(value) { if (!value)
     throw Error('migration_admission_unavailable'); }

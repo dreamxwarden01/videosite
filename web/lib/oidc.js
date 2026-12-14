@@ -151,6 +151,15 @@ async function rotateClientKey(operationId) {
   try { const store=signingStore();if(!store)throw new ClientSigningKeyError();return await store.schedule(); }
   catch { throw new ClientSigningKeyError(); }
 }
+// Public bootstrap material is independent of the current signing key. Reading
+// it must not contact SSO or silently switch a migrated client to its legacy key.
+function directoryRegistration() {
+  if (!pqExpected) return null;
+  const root = pqManagement.publicRootJwks();
+  const { ROOT_JWKS_PATH } = require('./pqc/scopedChallenge.js');
+  return { jwks_uri: pqExpected.origin + ROOT_JWKS_PATH, jwks: root };
+}
+
 async function clientKeyInfo() {
   if (pqExpected) {
     const selected=await pqManagement.signer(pqExpected.peer,'client-assertion'),status=await pqManagement.keyStatus();
@@ -362,4 +371,4 @@ async function publicJwks() {
   const {state,at}=await keyView();return projectJwks(state,at);
 }
 
-module.exports = { installPqRuntime, loadConfig, pinnedConfigurationErrors, beginFlow, authorizeUrl, exchangeCode, verifyIdToken, verifyIdTokenWithEvidence, userinfo, verifyLogoutToken, endSessionUrl, backchannelProtocol, signEventToken, verifyEventToken, signEventReceipt, verifyEventReceipt, verifySsoToken, ssoEventsUrl, ssoActivityUrl, signClientAssertion, publicJwks, fetchAccessState, fetchInternalAvatar, rotateClientKey, clientKeyInfo, ensureClientKey, hasClientKey };
+module.exports = { directoryRegistration, installPqRuntime, loadConfig, pinnedConfigurationErrors, beginFlow, authorizeUrl, exchangeCode, verifyIdToken, verifyIdTokenWithEvidence, userinfo, verifyLogoutToken, endSessionUrl, backchannelProtocol, signEventToken, verifyEventToken, signEventReceipt, verifyEventReceipt, verifySsoToken, ssoEventsUrl, ssoActivityUrl, signClientAssertion, publicJwks, fetchAccessState, fetchInternalAvatar, rotateClientKey, clientKeyInfo, ensureClientKey, hasClientKey };

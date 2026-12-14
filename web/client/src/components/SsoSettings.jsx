@@ -22,7 +22,6 @@ const EDITABLE_FIELDS = [
 const DERIVED_FIELDS = [
   { k: 'callback', label: 'Callback URL' },
   { k: 'backchannel', label: 'Back-channel events URL' },
-  { k: 'jwks', label: 'Client JWKS URL' },
 ];
 // Survives a step-up redirect that fires mid-modal (CSR generated / cert being
 // pasted), so the callback restores the SAME CSR instead of regenerating a key.
@@ -70,11 +69,13 @@ export default function SsoSettings() {
 
   // Transient "Copied!" feedback, keyed by which button was clicked.
   const [copiedKey, setCopiedKey] = useState(null);
+  const [manualRoot, setManualRoot] = useState(false);
   const copy = (text, key) => {
-    navigator.clipboard.writeText(text || '').then(() => {
+    Promise.resolve().then(() => navigator.clipboard.writeText(text || '')).then(() => {
+      if (key === 'directory-root') setManualRoot(false);
       setCopiedKey(key);
       setTimeout(() => setCopiedKey((k) => (k === key ? null : k)), 1500);
-    }).catch(() => {});
+    }).catch(() => { if (key === 'directory-root') setManualRoot(true); });
   };
 
   const loadMtls = useCallback(async () => {
@@ -297,7 +298,36 @@ export default function SsoSettings() {
             </div>
           ))}
 
+          {config.directory && <div className="vs-field" style={{ maxWidth: 560 }}>
+            <label className="vs-label" htmlFor="directory-root">Directory root JWKS URL</label>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <input className="vs-input" id="directory-root" readOnly value={config.directory.jwks_uri} onClick={event => event.target.select()}
+                style={{ minWidth: 0, fontFamily: 'var(--font-mono, ui-monospace, monospace)', fontSize: 12 }} />
+              <button type="button" className="vs-btn" onClick={() => copy(config.directory.jwks_uri, 'directory-url')}>
+                {copiedKey === 'directory-url' ? 'Copied!' : 'Copy'}
+              </button>
+            </div>
+            <p className="vs-hint" style={{ marginTop: 8 }}>Use this URL in DreamSSO, or paste the public ML-DSA-87 root. Signing keys rotate automatically.</p>
+            <button type="button" className="vs-btn" onClick={() => copy(JSON.stringify(config.directory.jwks), 'directory-root')}>
+              {copiedKey === 'directory-root' ? 'Copied!' : 'Copy public JWKS'}
+            </button>
+            {manualRoot && <label className="vs-label">Select and copy the public directory root
+              <textarea className="vs-input" readOnly rows={4} onFocus={event => event.target.select()}
+                value={JSON.stringify(config.directory.jwks)} />
+            </label>}
+          </div>}
+
           <div className="vs-label" style={subhead}>Client signing key</div>
+          <div className="vs-field" style={{ maxWidth: 560 }}>
+            <label className="vs-label" htmlFor="client-jwks">{config.directory
+              ? (config.jwks?.endsWith('/.well-known/jwks.json') ? 'Legacy JWKS URL' : 'Business JWKS URL')
+              : 'Client JWKS URL'}</label>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <input className="vs-input" id="client-jwks" readOnly value={config.jwks || ''} onClick={event => event.target.select()}
+                style={{ minWidth: 0, fontFamily: 'var(--font-mono, ui-monospace, monospace)', fontSize: 12 }} />
+              <button type="button" className="vs-btn" onClick={() => copy(config.jwks, 'jwks')}>{copiedKey === 'jwks' ? 'Copied!' : 'Copy'}</button>
+            </div>
+          </div>
           <div className="vs-field" style={{ maxWidth: 560 }}>
             <label className="vs-label">Current key{config.client_key?.rotated_at ? ` (rotated ${fmtTs(config.client_key.rotated_at)})` : ''}</label>
             <div style={{ display: 'flex', gap: 8 }}>

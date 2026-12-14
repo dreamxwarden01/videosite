@@ -1,3 +1,4 @@
+import { signRequest, viewFor } from './scopedChallenge.js';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { decodeJwt, decodeProtectedHeader } from 'jose';
@@ -9,9 +10,9 @@ import { PqcValidationError, requirePqc } from './errors.js';
 import { advancePublisherFloor, publisherReconciliation, signaturePermission, validateTrustFloor } from './policy.js';
 import { publicKeyForRole } from './publicKey.js';
 import { clearPrivateStore, decodePrivateStore, encodePrivateStore, importSlotSigner, validatePrivateSlot, PRIVATE_STATE_MAX_BYTES } from './privateStore.js';
-import { MAX_READINESS_TOKEN_BYTES, READINESS_REQUEST_TYPE, READINESS_REPLY_TYPE, requireVerifiedReadinessProof, requireFreshVerifiedReadinessProof } from './readiness.js';
+import { MAX_READINESS_TOKEN_BYTES, readinessRequestType, readinessReplyType, requireVerifiedReadinessProof, requireFreshVerifiedReadinessProof } from './readiness.js';
 import { compareAndSwapStateFile, readStateFile, StateFileError } from './stateFile.js';
-import { counter, digest, directoryDigest, kid, members, principal, record, servingInstance, validateAnchor, validateDirectorySnapshot, MAX_COUNTER, MAX_DIRECTORY_KEYS, MAX_REVOKED_KIDS } from './schema.js';
+import { counter, digest, directoryDigest, kid, members, principal, record, servingInstance, scopedDirectorySnapshot, validateAnchor, validateDirectorySnapshot, MAX_COUNTER, MAX_DIRECTORY_KEYS, MAX_REVOKED_KIDS } from './schema.js';
 import { SIGNATURE_PURPOSES } from './types.js';
 export const RETIRING_KEY_RETENTION_MS = 24 * 60 * 60 * 1000;
 export const BUSINESS_PURPOSES = SIGNATURE_PURPOSES.filter(purpose => purpose !== 'key-readiness');
@@ -39,6 +40,41 @@ function revision(value) {
     members(value, ['revision', 'digest'], 'publisher_revision_shape');
     return { revision: counter(value.revision), digest: digest(value.digest) };
 }
+function publication(value, peers) {
+    if (!record(value) || !Object.hasOwn(value, 'scopedDigests'))
+        return revision(value);
+    members(value, ['revision', 'digest', 'scopedDigests'], 'publisher_publication_shape');
+    requirePqc(record(value.scopedDigests), 'publisher_publication_shape');
+    const scopedDigests = Object.create(null);
+    for (const [peer, id] of Object.entries(value.scopedDigests)) {
+        requirePqc(peers.includes(peer), 'publisher_publication_peer');
+        scopedDigests[peer] = digest(id);
+    }
+    return { revision: counter(value.revision), digest: digest(value.digest), scopedDigests };
+}
+function sameRevision(a, b) {
+    return a.revision === b.revision && a.digest === b.digest;
+}
+function publishedAck(publication, ack) {
+    if (ack.version === 1)
+        return sameRevision(ack.binding, publication);
+    return BigInt(ack.binding.revision) === BigInt(publication.revision) + 1n
+        && publication.scopedDigests?.[ack.binding.peer] === ack.binding.digest;
+}
+/** Only a live, branded proof for this exact publication can extend the
+ * history map. Keep the original full digest unchanged for v1 peers. */
+function bindScopedAck(snapshot, rotation, ack) {
+    if (ack.version !== 2)
+        return;
+    const { peer, phase } = ack.binding;
+    const scoped = scopedDirectorySnapshot(snapshot, peer, next(snapshot.revision));
+    const source = rotation.publications[phase].at(-1);
+    requirePqc(source && source.revision === snapshot.revision && source.digest === directoryDigest(snapshot)
+        && ack.binding.revision === scoped.revision && ack.binding.digest === directoryDigest(scoped), 'publisher_ack_binding');
+    const views = source.scopedDigests ??= Object.create(null);
+    requirePqc(!Object.hasOwn(views, peer) || views[peer] === ack.binding.digest, 'publisher_ack_binding');
+    views[peer] = ack.binding.digest;
+}
 function decodeHistoricalToken(token) {
     try {
         return { header: decodeProtectedHeader(token), payload: decodeJwt(token) };
@@ -52,9 +88,10 @@ function proof(value) {
     // readiness brand; recordVerifiedAck separately requires the process brand.
     members(value, ['version', 'binding', 'requester', 'responder', 'requestToken', 'responseToken', 'responseHash',
         'responderAnchorEpoch', 'responderKeyId', 'verifiedBootId', 'verifiedMonotonicMs'], 'publisher_proof_shape');
-    requirePqc(value.version === 1, 'publisher_proof_version');
+    requirePqc(value.version === 1 || value.version === 2, 'publisher_proof_version');
     members(value.binding, ['issuer', 'peer', 'kid', 'phase', 'revision', 'digest', 'nonce', 'challengeHash',
-        'responderRevision', 'responderDigest', 'build', 'instance'], 'publisher_ack_shape');
+        'responderRevision', 'responderDigest', 'build', 'instance', ...(value.version === 2 ? ['profile'] : [])], 'publisher_ack_shape');
+    requirePqc(value.version === 1 || value.binding.profile === 2, 'publisher_proof_version');
     const binding = value.binding;
     principal(binding.issuer);
     principal(binding.peer);
@@ -64,7 +101,7 @@ function proof(value) {
     digest(binding.digest);
     counter(binding.responderRevision);
     digest(binding.responderDigest);
-    validateChallenge({ v: 1, issuer: binding.issuer, requester: binding.peer, nonce: binding.nonce });
+    validateChallenge({ v: value.version, issuer: binding.issuer, requester: binding.peer, nonce: binding.nonce }, value.version);
     const requester = servingInstance(value.requester), responder = servingInstance(value.responder);
     requirePqc(binding.build === responder.build && binding.instance === responder.instance, 'publisher_ack_instance');
     for (const token of [value.requestToken, value.responseToken])
@@ -74,14 +111,14 @@ function proof(value) {
         && hash(value.responseToken) === digest(value.responseHash), 'publisher_proof_digest');
     const requestToken = decodeHistoricalToken(value.requestToken), responseToken = decodeHistoricalToken(value.responseToken);
     const requestHeader = requestToken.header, responseHeader = responseToken.header;
-    requirePqc(requestHeader.alg === 'ML-DSA-65' && requestHeader.typ === READINESS_REQUEST_TYPE && requestHeader.kid === binding.kid
-        && responseHeader.alg === 'ML-DSA-65' && responseHeader.typ === READINESS_REPLY_TYPE && responseHeader.kid === value.responderKeyId, 'publisher_proof_header');
+    requirePqc(requestHeader.alg === 'ML-DSA-65' && requestHeader.typ === readinessRequestType(value.version) && requestHeader.kid === binding.kid
+        && responseHeader.alg === 'ML-DSA-65' && responseHeader.typ === readinessReplyType(value.version) && responseHeader.kid === value.responderKeyId, 'publisher_proof_header');
     const request = requestToken.payload, response = responseToken.payload;
-    requirePqc(request.v === 1 && request.iss === binding.issuer && request.aud === binding.peer && request.nonce === binding.nonce
+    requirePqc(request.v === value.version && request.iss === binding.issuer && request.aud === binding.peer && request.nonce === binding.nonce
         && request.phase === binding.phase && request.key_kid === binding.kid && request.key_thumbprint === binding.kid
         && request.revision === binding.revision && request.digest === binding.digest
         && request.build === requester.build && request.instance === requester.instance, 'publisher_proof_request');
-    requirePqc(response.v === 1 && response.iss === binding.peer && response.aud === binding.issuer && response.nonce === binding.nonce
+    requirePqc(response.v === value.version && response.iss === binding.peer && response.aud === binding.issuer && response.nonce === binding.nonce
         && response.request_hash === binding.challengeHash && response.key_issuer === binding.issuer && response.key_kid === binding.kid
         && response.key_thumbprint === binding.kid && response.phase === binding.phase && response.issuer_revision === binding.revision
         && response.issuer_digest === binding.digest && response.responder_revision === binding.responderRevision
@@ -110,9 +147,10 @@ function rotation(value, snapshot, historical) {
     members(value.publications, ['staged', 'active'], 'publisher_publications_shape');
     requirePqc(Array.isArray(value.publications.staged) && Array.isArray(value.publications.active)
         && value.publications.staged.length + value.publications.active.length <= 32, 'publisher_publication_limit');
-    const publications = { staged: value.publications.staged.map(revision), active: value.publications.active.map(revision) };
-    requirePqc(publications.staged.length > 0 && same(publications.staged[0], staged)
-        && (active ? publications.active.length > 0 && same(publications.active[0], active) : publications.active.length === 0), 'publisher_publication_binding');
+    const publications = { staged: value.publications.staged.map(item => publication(item, peers)),
+        active: value.publications.active.map(item => publication(item, peers)) };
+    requirePqc(publications.staged.length > 0 && sameRevision(publications.staged[0], staged)
+        && (active ? publications.active.length > 0 && sameRevision(publications.active[0], active) : publications.active.length === 0), 'publisher_publication_binding');
     for (const phase of ['staged', 'active']) {
         let previous = 0n;
         for (const published of publications[phase]) {
@@ -131,10 +169,12 @@ function rotation(value, snapshot, historical) {
             const entry = acks[peer][phase];
             if (entry)
                 requirePqc(entry.binding.issuer === snapshot.issuer && entry.binding.peer === peer
-                    && entry.binding.kid === selected && entry.binding.phase === phase && publications[phase].some(expected => entry.binding.revision === expected.revision && entry.binding.digest === expected.digest), 'publisher_ack_binding');
+                    && entry.binding.kid === selected && entry.binding.phase === phase
+                    && publications[phase].some(expected => publishedAck(expected, entry)), 'publisher_ack_binding');
         }
         if (acks[peer].active)
-            requirePqc(acks[peer].staged && acks[peer].active.binding.nonce !== acks[peer].staged.binding.nonce
+            requirePqc(acks[peer].staged && acks[peer].staged.version === acks[peer].active.version
+                && acks[peer].active.binding.nonce !== acks[peer].staged.binding.nonce
                 && acks[peer].active.binding.challengeHash !== acks[peer].staged.binding.challengeHash, 'publisher_ack_reused');
         if (value.status === 'complete')
             requirePqc(acks[peer].staged && acks[peer].active, 'publisher_ack_missing');
@@ -369,6 +409,81 @@ export class LocalPublisher {
     }
     /** Process cache only. It never resets a persisted floor or trusts UTC. */
     invalidateDirectoryCache() { this.#cached = undefined; }
+    /** A typed proof of who is requesting the pinned issuer's view. This is
+     * never a general-purpose signing capability. */
+    async signRequest(request) {
+        const loaded = await this.#load();
+        try {
+            await this.#reconcile(loaded);
+            const root = loaded.store.slots.find(slot => slot.role === 'directory');
+            const token = await signRequest(request, this.#anchor, await importSlotSigner(root), this.#options.clock.read());
+            this.#unchanged(loaded);
+            return token;
+        }
+        finally {
+            clearPrivateStore(loaded.store);
+        }
+    }
+    async answerScoped(request) {
+        const input = validateChallenge(request, 2), loaded = await this.#load();
+        try {
+            await this.#reconcile(loaded);
+            const view = viewFor(loaded.state.snapshot, input.requester);
+            const root = loaded.store.slots.find(slot => slot.role === 'directory');
+            const token = await signDirectoryReply(view, input, { issuer: this.#anchor.issuer, anchorEpoch: this.#anchor.epoch,
+                publicKey: this.#anchor.publicKey, key: await importSlotSigner(root), serving: this.#serving }, advancePublisherFloor(null, view), Math.floor(this.#options.clock.read().wallTimeMs / 1000));
+            this.#unchanged(loaded);
+            return token;
+        }
+        finally {
+            clearPrivateStore(loaded.store);
+        }
+    }
+    async scopedView(peer) {
+        const challenges = new ChallengeBook(), pending = challenges.issue(this.#anchor.issuer, peer, this.#options.clock.read(), 2);
+        const token = await this.answerScoped(pending.request);
+        return verifyDirectoryReply(token, { anchor: this.#anchor, pending, challenges, clock: this.#options.clock });
+    }
+    /** Dynamic peers have their own durable issuance pointers. The shared ring
+     * still controls the lifecycle and revocations of every private slot. */
+    async scopedSigner(peer, purpose, resolve) {
+        const loaded = await this.#load();
+        try {
+            await this.#reconcile(loaded);
+            const keyId = (state) => {
+                const selected = resolve();
+                return purpose === 'key-readiness' ? state.rotation?.kid ??
+                    state.snapshot.keys.find(entry => entry.state === 'active' && entry.purposes.includes('key-readiness'))?.publicKey.kid : selected;
+            };
+            const kid = keyId(loaded.state);
+            requirePqc(kid, 'publisher_issuance_blocked');
+            const value = await this.scopedView(peer);
+            const permission = await signaturePermission(value, { read: async () => ({ generation: loaded.store.generation,
+                    floor: advancePublisherFloor(null, viewFor(loaded.state.snapshot, peer)) }), compareAndSwap: async () => false }, { peer, purpose, operation: 'sign', algorithm: 'ML-DSA-65', kid, channel: this.#options.channelForPurpose(purpose) }, this.#options.clock);
+            const slot = loaded.store.slots.find(s => s.role === 'operational' && s.publicJwk.kid === kid);
+            requirePqc(slot, 'publisher_private_slot_missing');
+            const key = await importSlotSigner(slot);
+            const assertCurrent = async () => {
+                const fresh = await this.#load();
+                try {
+                    await this.#reconcile(fresh);
+                    requirePqc(keyId(fresh.state) === kid && directoryDigest(viewFor(fresh.state.snapshot, peer)) === permission.digest, 'publisher_signer_obsolete');
+                    requireFreshDirectory(value.lease, this.#options.clock.read());
+                    if (purpose !== 'key-readiness')
+                        this.#options.clock.assertBusinessTime(this.#anchor.issuer, value.lease);
+                    this.#unchanged(fresh);
+                }
+                finally {
+                    clearPrivateStore(fresh.store);
+                }
+            };
+            await assertCurrent();
+            return { kind: 'pq', algorithm: 'ML-DSA-65', kid, key, permission, assertCurrent };
+        }
+        finally {
+            clearPrivateStore(loaded.store);
+        }
+    }
     async answerChallenge(challenge) {
         const input = validateChallenge(challenge), loaded = await this.#load();
         try {
@@ -538,9 +653,16 @@ export class LocalPublisher {
                     // be protected (two bases plus two ACKs for each of eight peers).
                     const identity = (value) => value.revision + ':' + value.digest;
                     const protectedIds = new Set([identity(state.rotation.staged),
-                        ...(state.rotation.active ? [identity(state.rotation.active)] : []),
-                        ...Object.values(state.rotation.acks).flatMap(row => [row.staged, row.active]
-                            .filter(value => value !== null).map(value => identity(value.binding)))]);
+                        ...(state.rotation.active ? [identity(state.rotation.active)] : [])]);
+                    for (const row of Object.values(state.rotation.acks)) {
+                        for (const ack of [row.staged, row.active]) {
+                            if (!ack)
+                                continue;
+                            const source = records[ack.binding.phase].find(item => publishedAck(item, ack));
+                            requirePqc(source, 'publisher_ack_binding');
+                            protectedIds.add(identity(source));
+                        }
+                    }
                     let removed = false;
                     for (const phase of ['staged', 'active']) {
                         const index = records[phase].findIndex(value => !protectedIds.has(identity(value)));
@@ -638,16 +760,18 @@ export class LocalPublisher {
             const current = loaded.state.rotation;
             requirePqc(current && current.peers.includes(binding.peer) && binding.issuer === this.#anchor.issuer
                 && binding.kid === current.kid, 'publisher_ack_binding');
-            requirePqc(current.publications[binding.phase].some(expected => binding.revision === expected.revision
-                && binding.digest === expected.digest), 'publisher_ack_binding');
+            bindScopedAck(loaded.state.snapshot, current, history);
+            requirePqc(current.publications[binding.phase].some(expected => publishedAck(expected, history)), 'publisher_ack_binding');
             requirePqc(binding.phase === 'staged' ? current.status === 'staged' : current.status === 'active', 'publisher_ack_phase');
             const previous = current.acks[binding.peer][binding.phase];
+            requirePqc(!previous || previous.version === history.version, 'publisher_ack_profile');
             if (previous && !same(previous, history))
                 requirePqc(BigInt(binding.revision) > BigInt(previous.binding.revision)
                     || binding.revision === previous.binding.revision && (history.verifiedBootId !== previous.verifiedBootId
                         || history.verifiedMonotonicMs > previous.verifiedMonotonicMs), 'publisher_ack_stale');
             if (binding.phase === 'active') {
                 const first = current.acks[binding.peer].staged;
+                requirePqc(first?.version === history.version, 'publisher_ack_profile');
                 requirePqc(first && first.binding.nonce !== binding.nonce && first.binding.challengeHash !== binding.challengeHash, 'publisher_ack_reused');
             }
             current.acks[binding.peer][binding.phase] = history;
@@ -691,8 +815,12 @@ export class LocalPublisher {
             requirePqc(current && current.id === input.rotationId && current.status === 'active' && current.peers.includes(peer), 'publisher_rotation_binding');
             const first = current.acks[peer].staged;
             requirePqc(first, 'publisher_ack1_required');
-            requirePqc(history.binding.peer === peer && history.binding.kid === current.kid
-                && history.binding.revision === state.snapshot.revision && history.binding.digest === directoryDigest(state.snapshot), 'publisher_switch_proof_binding');
+            requirePqc(first.version === history.version, 'publisher_ack_profile');
+            bindScopedAck(state.snapshot, current, history);
+            const publication = current.publications.active.at(-1);
+            requirePqc(history.binding.peer === peer && history.binding.kid === current.kid && publication
+                && publication.revision === state.snapshot.revision && publication.digest === directoryDigest(state.snapshot)
+                && publishedAck(publication, history), 'publisher_switch_proof_binding');
             requirePqc(history.binding.nonce !== first.binding.nonce && history.binding.challengeHash !== first.binding.challengeHash, 'publisher_ack_reused');
             requirePqc(state.snapshot.keys.some(key => key.publicKey.kid === current.kid && key.state === 'active'), 'publisher_rotation_key');
             this.#freshSwitchProof(history);

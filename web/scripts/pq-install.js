@@ -4,6 +4,7 @@
 // Do not import the application server or write an environment file here.
 const { createMigrationAdmission } = require('../lib/pqc/migrationAdmission.js');
 const { configuredTrustPaths, loadRuntimeTrustConfig } = require('../lib/pqc/runtimeConfig.js');
+const { canonicalDigest } = require('../lib/pqc/canonical.js');
 const { readOperatorInput } = require('../lib/pqc/operatorMain.js');
 const { createPqBootstrap } = require('../services/pqRuntime');
 const { s2sFetch } = require('../services/s2sFetch');
@@ -59,7 +60,8 @@ async function main() {
         if (!admission.enabled || admission.status().phase !== 'attest') throw Error('pq_install_hold_required');
     };
     assertHeld();
-    const plan = installationPlan(env, loadRuntimeTrustConfig(configuredTrustPaths(env).file));
+    const pins = loadRuntimeTrustConfig(configuredTrustPaths(env).file);
+    const plan = installationPlan(env, pins);
     let runtime;
     const bootstrap = createPqBootstrap({
         transport: (url, init) => s2sFetch(url, init, true),
@@ -67,6 +69,7 @@ async function main() {
     });
     try {
         await bootstrap.start();
+        if (runtime.trustConfigDigest !== canonicalDigest(pins)) throw Error('pq_install_identity_mismatch');
         await requirePolicy(runtime, plan.peer, false);
         const pem = command === 'certificate' ? await readOperatorInput() : null;
         const result = await withDatabase(env, async db => {

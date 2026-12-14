@@ -6628,7 +6628,7 @@
         "x-permission": "manageSite",
         "responses": {
           "200": {
-            "description": "Connection config: issuer, client_id, account_portal, callback, backchannel, jwks, client_key"
+            "description": "Connection settings with callback and back-channel endpoints, public JWKS, signing status and an optional directory root URL and JWKS"
           },
           "401": {
             "description": "No/invalid session (requireAuth)",

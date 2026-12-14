@@ -16,7 +16,9 @@ export function createRotationScheduler(runtime, intervalMs = 5_000) {
             timer = undefined;
             active = (async () => {
                 try {
-                    await runtime.advanceRotation();
+                    const status = await runtime.advanceRotation();
+                    if (!stopping && (!status || status.phase === 'complete'))
+                        await runtime.maintainDirectory?.();
                 }
                 catch (error) {
                     if (isStateIoFault(error) || stateIoFaulted() || runtime.operatorRequired?.()) {

@@ -205,9 +205,9 @@ Ed25519 key.
    operator with service `videosite` and that operation. Submit canonical
    JSON on stdin. Use `provision-prepare` with `initial.pqOnly` set to true,
    a new store UUID, the client ID as issuer, site origin, and just the SSO
-   as peer. Independently confirm both public directory fingerprints, install
-   the verified pins and complete `provision-publish`. Use the agreed
-   bootstrap assurance. Keep the same operation, identity and pins throughout.
+   as peer. Confirm the SSO anchor through your trusted management channel.
+   Install the verified public pins and complete `provision-publish`. Use the
+   agreed bootstrap assurance. Keep the same operation, identity and pins throughout.
 3. Run `node scripts/pq-install.js prepare`. It probes Redis and R2, applies
    the baseline and strict migrations, saves a pending identity binding,
    and prints a P-384 public CSR. A retry with the same binding returns the
@@ -218,13 +218,24 @@ Ed25519 key.
    chain on stdin to `node scripts/pq-install.js certificate`. The pending
    private key stays encrypted on the server.
 5. Start `node scripts/pq-install.js directory` on the configured Web port.
-   Only local health and approved PQ directory routes are served. Use the
-   SSO enrollment operation and the VideoSite operator to activate both
-   directions, including staged and active readiness and canary verification.
-   Keep the directory process available during these exchanges. Register
-   the PQ client on DreamSSO with the same client ID, site origin,
-   `/auth/callback` and `/backchannel/events`. The SSO must be accepting
-   v2 catalog events before the next step.
+   Only local health and approved PQ directory routes are served. Keep the
+   listener up through the following steps.
+
+   - In DreamSSO Admin, register the client ID, HTTPS hostname, callback
+     `/auth/callback` and events path `/backchannel/events`. Fetch the site's
+     **directory root JWKS** at `/pq-directory/v2/jwks` or paste its public
+     ML-DSA-87 root JWK. Use the public key inside the anchor returned by
+     `provision-prepare`. Never paste the private store or any private key.
+     Confirm the application, origin and fingerprint before pinning the root.
+   - A newly pinned app can appear under **Pending registration**. This does
+     not grant sign-in. With the VideoSite directory listener still running,
+     use the VideoSite operator inside its container to run `rotation-start`,
+     then `rotation-advance` until completion. Verify both staged and active
+     acknowledgements and run the operator canary. Retry an interrupted
+     operation with its existing UUID.
+   - Return to the same pending client in DreamSSO. Check readiness and finish
+     registration. Do not provision a second root. Confirm the SSO has enabled
+     the registration and can accept signed v2 role events before continuing.
 6. Run `node scripts/pq-install.js finish` in the same container while the
    VideoSite admission remains at `attest`. It requires both policy floors
    at `pq_only`, active signing and a verified v2 completion receipt for
@@ -295,12 +306,29 @@ release.
 While held, `/healthz` reports local trust initialization independently of peer
 availability and business startup. After release, it stays unavailable until
 deferred startup finishes; it does not certify that every business request can
-succeed. The canonical `/pq-directory/v1/challenge`, `/readiness` and `/jwks`
-handlers run before body parsers, installation and browser authentication. The
-new JWKS contains only active/retiring ML65 public keys; the old JWKS remains the
-separate Ed compatibility endpoint. Directory traffic uses the existing mTLS
-transport. Graceful shutdown closes directory clients and drains private-state
-writers within the existing application stop budget.
+succeed. The directory handlers run before body parsers, installation and
+browser authentication. Keep these paths distinct.
+
+| Resource | Purpose |
+|---|---|
+| GET `/pq-directory/v2/jwks` | Long-lived public ML-DSA-87 directory root for registration. |
+| GET `/pq-directory/v1/jwks` | Active and retiring ML-DSA-65 business public keys. |
+| GET `/.well-known/jwks.json` | Legacy public keys on compatible installations only. |
+| POST `/pq-directory/v1/challenge` | Original JSON challenges and authenticated per-client challenges with content type `application/jose`. |
+| POST `/pq-directory/v1/readiness` | Signed readiness requests and replies. |
+
+Allow the existing mTLS path to carry both challenge formats. Preserve the
+content type and request body. A browser challenge or redirect cannot complete
+a directory exchange. The v2 wire format retains the protected POST paths.
+Each authorized peer receives its own policy. Once a verified per-client
+directory has been accepted, that relationship cannot fall back to the
+old protocol. Keep both the directory state and the trust files across
+upgrades and restores. A normal business-key rollover preserves the root.
+
+The SSO settings page exposes the root URL and a public JWKS copy action for
+PQ installations. A change to this root needs separate approval. Graceful
+shutdown closes directory clients and drains private-state writers within
+the existing application stop budget.
 
 The existing administrator key controls show the current PQ key and its actual
 rotation phase. Rotation uses a stable operation UUID so an uncertain result can

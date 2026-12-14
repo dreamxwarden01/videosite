@@ -12,7 +12,7 @@ function check(condition) {
 function nativeIdentity(env) {
     const client = env.OIDC_CLIENT_ID, peer = env.SSO_ISSUER;
     const site = operatorOrigin(env.OIDC_REDIRECT_URI);
-    check(/^[a-z0-9](?:[a-z0-9_-]{0,62}[a-z0-9])?$/.test(client || '') &&
+    check(/^[a-z0-9](?:[a-z0-9_-]{0,62}[a-z0-9])?$/.test(client || '') && client !== 'new' && !Object.hasOwn(Object.prototype, client) &&
         /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/.test(new URL(site).host) &&
         site + '/auth/callback' === env.OIDC_REDIRECT_URI && peer === operatorOrigin(peer) &&
         (!env.SSO_INTERNAL || env.SSO_INTERNAL === peer) && site !== peer);
@@ -38,7 +38,7 @@ async function requirePolicy(runtime, peer, requireReady) {
 async function verifyInstalledIdentity(env, pins, runtime, settings) {
     const { client, peer, site } = nativeIdentity(env);
     check(env.PQC_REQUIRED === '1' && env.SSO_BACKCHANNEL_PROTOCOL === '2' &&
-        settings.pq_install_identity === identityDigest(env, pins) &&
+        settings.pq_install_identity === identityDigest(env, pins) && runtime.trustConfigDigest === canonicalDigest(pins) &&
         runtime.issuer === client && settings.sso_client_id === client && settings.sso_issuer === peer &&
         settings.site_protocol === 'https' && settings.site_hostname === new URL(site).host);
     await requirePolicy(runtime, peer, true);

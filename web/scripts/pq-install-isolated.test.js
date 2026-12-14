@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { randomBytes, randomUUID, webcrypto } = require('node:crypto');
+const { canonicalDigest } = require('../lib/pqc/canonical.js');
 const { prepare, certificate, readPending, finish, withDatabase, installationPlan } = require('../services/pqInstall');
 const x509 = require('@peculiar/x509');
 
@@ -54,7 +55,7 @@ test('fresh PQ installation applies migrations once, keeps its CSR and seals onl
         const rp = await jose.generateKeyPair(algorithm), sso = await jose.generateKeyPair(algorithm);
         const status = { inbound: 'pq_only', outbound: 'pq_only', ready: false };
         const runtime = {
-            issuer: client, peerStatus: async () => status,
+            issuer: client, trustConfigDigest: canonicalDigest(pins), peerStatus: async () => status,
             signer: async () => ({ kind: 'pq', key: rp.privateKey, kid: 'rp', algorithm, assertCurrent() {} }),
             verification: async () => ({ algorithms: [algorithm], keys: async () => sso.publicKey,
                 assertCurrent() {}, verifyArtifact: assert.fail }),

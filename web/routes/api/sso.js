@@ -54,6 +54,7 @@ router.get('/sso/config', async (req, res) => {
     backchannel_protocol: oidc.backchannelProtocol(),
     jwks: base ? base + (require('../../middleware/installer').isNativePq()
         ? require('../../lib/pqc/runtime.js').PUBLIC_PQ_JWKS_PATH : '/.well-known/jwks.json') : '',
+    directory: oidc.directoryRegistration(),
     client_key: await oidc.clientKeyInfo().catch(() => null),
   });
 });

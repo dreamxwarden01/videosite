@@ -1,3 +1,4 @@
+import { MAX_SIGNED_CHALLENGE_BYTES } from './schema.js';
 import { Agent, fetch as undiciFetch } from 'undici';
 import { X509Certificate, createPrivateKey } from 'node:crypto';
 import { requirePqc } from './errors.js';
@@ -41,7 +42,9 @@ export function lazyOperatorTransport(load) {
             const now = Date.now();
             requirePqc(!closed && value.leaves.every(cert => now >= Date.parse(cert.validFrom) && now < Date.parse(cert.validTo)), 'operator_mtls_unavailable');
             const type = value.routes.get(url), headers = new Headers(init.headers);
-            requirePqc(type && init.method === 'POST' && headers.get('content-type') === type && typeof init.body === 'string' && Buffer.byteLength(init.body) <= 32768, 'operator_transport_scope');
+            requirePqc(type && init.method === 'POST' && typeof init.body === 'string' &&
+                (headers.get('content-type') === type || type === 'application/json' && url.endsWith('/pq-directory/v1/challenge') &&
+                    headers.get('content-type') === 'application/jose' && Buffer.byteLength(init.body) <= MAX_SIGNED_CHALLENGE_BYTES) && Buffer.byteLength(init.body) <= 32768, 'operator_transport_scope');
             for (const [name] of headers)
                 requirePqc(['content-type', 'accept'].includes(name), 'operator_transport_scope');
             return await undiciFetch(url, { method: 'POST', body: init.body, headers: Object.fromEntries(headers), redirect: 'manual', credentials: 'omit', cache: 'no-store', signal: AbortSignal.any([AbortSignal.timeout(10000), ...(init.signal ? [init.signal] : [])]), dispatcher: value.agent });

@@ -4,7 +4,7 @@ import { requireFreshDirectory } from './clock.js';
 import { requireVerifiedDirectory, verifyDirectoryReply } from './directory.js';
 import { PqcValidationError, requirePqc } from './errors.js';
 import { persistReceiverFloor, signaturePermission, validateTrustFloor } from './policy.js';
-import { DIRECTORY_CHALLENGE_PATH, MAX_CHALLENGE_BYTES, MAX_DIRECTORY_PEERS, MAX_DIRECTORY_TOKEN_BYTES, principal, validateAnchor } from './schema.js';
+import { DIRECTORY_CHALLENGE_PATH, SCOPED_DIRECTORY_CHALLENGE_PATH, MAX_CHALLENGE_BYTES, MAX_SIGNED_CHALLENGE_BYTES, MAX_DIRECTORY_PEERS, MAX_DIRECTORY_TOKEN_BYTES, principal, validateAnchor } from './schema.js';
 function waitForCooldown(milliseconds, signal) {
     if (signal.aborted)
         return Promise.reject(new DirectoryUnavailable('directory_request_aborted'));
@@ -89,14 +89,20 @@ export class DirectoryClient {
     constructor(options) {
         this.options = options;
         this.requester = principal(options.requester);
-        requirePqc(Array.isArray(options.issuers) && options.issuers.length > 0 && options.issuers.length <= MAX_DIRECTORY_PEERS, 'directory_configuration_invalid');
+        requirePqc(Array.isArray(options.issuers) && options.issuers.length > 0
+            && options.issuers.filter(entry => entry.version !== 2).length <= MAX_DIRECTORY_PEERS, 'directory_configuration_invalid');
         requirePqc(options.selfTransport === undefined || options.selfTransport === 'in-process'
             && options.issuers.length === 1 && options.issuers[0]?.issuer === this.requester, 'directory_configuration_invalid');
         this.challenges = new ChallengeBook(undefined, options.selfTransport === 'in-process' ? 0 : undefined);
+        requirePqc(options.persistVerified === undefined || typeof options.persistVerified === 'function', 'directory_configuration_invalid');
         requirePqc(typeof options.transport === 'function' && typeof options.confirmClock === 'function'
             && options.floors && options.clock, 'directory_configuration_invalid');
         for (const entry of options.issuers) {
             const issuer = principal(entry.issuer), anchor = validateAnchor(entry.anchor);
+            const version = entry.version === undefined ? 1 : entry.version;
+            requirePqc(version === 2 ? issuer !== this.requester && typeof entry.signChallenge === 'function'
+                : version === 1 && entry.signChallenge === undefined, 'directory_configuration_invalid');
+            const expectedPath = version === 2 ? SCOPED_DIRECTORY_CHALLENGE_PATH : DIRECTORY_CHALLENGE_PATH;
             requirePqc(anchor.issuer === issuer && !this.issuers.has(issuer), 'directory_configuration_invalid');
             let url;
             try {
@@ -106,8 +112,9 @@ export class DirectoryClient {
                 throw new PqcValidationError('directory_url_invalid');
             }
             requirePqc(url.protocol === 'https:' && !url.username && !url.password && !url.search && !url.hash
-                && url.pathname === DIRECTORY_CHALLENGE_PATH && url.href === entry.challengeUrl, 'directory_url_invalid');
-            this.issuers.set(issuer, Object.freeze({ issuer, anchor: Object.freeze(anchor), challengeUrl: url.href }));
+                && url.pathname === expectedPath && url.href === entry.challengeUrl, 'directory_url_invalid');
+            this.issuers.set(issuer, Object.freeze({ issuer, anchor: Object.freeze(anchor), challengeUrl: url.href, version,
+                ...(entry.signChallenge ? { signChallenge: entry.signChallenge } : {}) }));
         }
     }
     configured(issuer) {
@@ -123,7 +130,7 @@ export class DirectoryClient {
         requireFreshDirectory(value.lease, this.options.clock.read());
         const read = await this.options.floors.read(value.snapshot.issuer);
         const floor = validateTrustFloor(read.floor);
-        requirePqc(floor.issuer === value.snapshot.issuer && floor.anchorEpoch === value.snapshot.anchorEpoch
+        requirePqc(floor.version === value.snapshot.version && floor.issuer === value.snapshot.issuer && floor.anchorEpoch === value.snapshot.anchorEpoch
             && floor.revision === value.snapshot.revision && floor.contentDigest === value.contentDigest, 'trust_floor_not_current');
         requireFreshDirectory(value.lease, this.options.clock.read());
     }
@@ -141,17 +148,34 @@ export class DirectoryClient {
         }
     }
     async fetchDirectory(entry) {
-        const pending = this.challenges.issue(entry.issuer, this.requester, this.options.clock.read());
+        const pending = this.challenges.issue(entry.issuer, this.requester, this.options.clock.read(), entry.version);
         const controller = new AbortController();
         this.controllers.add(controller);
         try {
             const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]);
+            const scoped = pending.request.v === 2;
+            const body = scoped ? await entry.signChallenge(pending.request)
+                : canonicalJson(pending.request, { maxBytes: MAX_CHALLENGE_BYTES });
+            if (scoped) {
+                requirePqc(typeof body === 'string' && Buffer.byteLength(body) <= MAX_SIGNED_CHALLENGE_BYTES
+                    && /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(body), 'directory_challenge_invalid');
+                this.challenges.assertPending(pending, this.options.clock.read());
+                if (this.closed || signal.aborted)
+                    throw new DirectoryUnavailable('directory_request_aborted');
+            }
             const response = await this.options.transport(entry.challengeUrl, { method: 'POST', redirect: 'manual', credentials: 'omit',
-                headers: { 'content-type': 'application/json', accept: 'application/jose' },
-                body: canonicalJson(pending.request, { maxBytes: MAX_CHALLENGE_BYTES }), signal });
+                headers: { 'content-type': scoped ? 'application/jose' : 'application/json', accept: 'application/jose' },
+                body, signal });
             const token = await responseToken(response);
             const value = await verifyDirectoryReply(token, { anchor: entry.anchor, pending, challenges: this.challenges, clock: this.options.clock });
-            await persistReceiverFloor(value, this.options.floors, this.options.clock);
+            if (this.options.persistVerified) {
+                requireVerifiedDirectory(value);
+                await this.options.persistVerified(value);
+                await this.currentFloor(value);
+            }
+            else {
+                await persistReceiverFloor(value, this.options.floors, this.options.clock);
+            }
             await this.options.confirmClock(entry.issuer, value);
             await this.currentFloor(value);
             if (this.closed || controller.signal.aborted)

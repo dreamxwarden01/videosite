@@ -20,7 +20,7 @@ async function loadCanonicalCore() {
 /** Local-only bootstrap precedes every parser/setup/auth path. No peer is needed
  * to validate required local state or expose the directory listener. */
 function createPqBootstrap({ env = process.env, loadCore = loadCanonicalCore,
-    transport = (...args) => require('./s2sFetch').s2sFetch(...args),
+    transport = (url, init) => require('./s2sFetch').s2sFetch(url, init, true),
     installCrypto = (runtime, expected) => require('../lib/oidc').installPqRuntime(runtime, expected),
     installSession = provider => require('./sessionSignature').installSessionPolicy(provider),
 } = {}) {

@@ -1,3 +1,4 @@
+import { MAX_SIGNED_CHALLENGE_BYTES } from '../pqc/schema.js';
 import { Agent, fetch as undiciFetch } from 'undici';
 import { X509Certificate, createPrivateKey } from 'node:crypto';
 import { configuredTrustPaths, loadRuntimeTrustConfig } from '../pqc/runtimeConfig.js';
@@ -22,7 +23,11 @@ export function operatorTransport(origins, cert, key) {
         return { async request(url, init) {
                 need(process.env.NODE_TLS_REJECT_UNAUTHORIZED !== '0' && Date.now() >= Date.parse(leaf.validFrom) && Date.now() < Date.parse(leaf.validTo), 'policy_unavailable');
                 const type = routes.get(url), headers = new Headers(init.headers);
-                need(type && init.method === 'POST' && headers.get('content-type') === type && typeof init.body === 'string' && Buffer.byteLength(init.body) <= 262144, 'invalid_request');
+                // Scoped peers sign their nonce challenge on the same ingress path.
+                const signedChallenge = type === 'application/json' && url.endsWith('/pq-directory/v1/challenge') &&
+                    headers.get('content-type') === 'application/jose';
+                need(type && init.method === 'POST' && (headers.get('content-type') === type || signedChallenge) &&
+                    typeof init.body === 'string' && Buffer.byteLength(init.body) <= (signedChallenge ? MAX_SIGNED_CHALLENGE_BYTES : 262144), 'invalid_request');
                 for (const [name] of headers)
                     need(['content-type', 'accept'].includes(name), 'invalid_request');
                 return await undiciFetch(url, { method: 'POST', body: init.body, headers: Object.fromEntries(headers), redirect: 'error', credentials: 'omit', cache: 'no-store', signal: AbortSignal.any([AbortSignal.timeout(10000), ...(init.signal ? [init.signal] : [])]), dispatcher });
@@ -52,7 +57,7 @@ export async function operatorRuntime(service, init, key, transport, identity, e
     const runtime = await openPqRuntime({ serviceProfile: service, paths: paths, expectedIssuer: expected.issuer, origin: expected.origin, build: expected.build, privateSealing: { mode: 'aes-256-gcm', key }, transport,
         channelForPurpose: purpose => purpose === 'key-readiness' ? 'readiness' : ['event-envelope', 'event-receipt', 'access-state-query', 'access-state-reply'].includes(purpose) ? 'backchannel-v2' : 'oidc' });
     try {
-        need(hash(runtime.serving) === hash(expected.serving), 'scope_mismatch');
+        need(hash(runtime.serving) === hash(expected.serving) && runtime.trustConfigDigest === hash(pins), 'scope_mismatch');
         const current = async () => { checkGate(); await runtime.initializeLocal(); for (const peer of pins.peers)
             for (const purpose of requiredSigningPurposes(service)) {
                 const signer = await runtime.signer(peer.issuer, purpose);

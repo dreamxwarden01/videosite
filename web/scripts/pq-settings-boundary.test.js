@@ -17,7 +17,7 @@ async function fixture({ legacy = false, native = false } = {}) {
  const cache = { getSetting: async (key, fallback) => settings.has(key) ? settings.get(key) : fallback, invalidate: async () => {} };
  const oidc = load('lib/oidc.js', { crypto: require('node:crypto'), fs: { existsSync() { assert.fail('No legacy key read'); } }, path,
   '../services/cache/settingsCache': cache, '../services/clientSigningKeys': require('../services/clientSigningKeys'), '../services/s2sFetch': { s2sFetch() { assert.fail('No configuration network I/O'); } },
-  './ssoProtocolPolicy': { BACKCHANNEL_PROTOCOL: 2 }, './ssoCrypto': require('../lib/ssoCrypto'), './ssoSignaturePolicy': require('../lib/ssoSignaturePolicy'), './pqApplicationAdapter': require('../lib/pqApplicationAdapter') },
+  './pqc/scopedChallenge.js': require('../lib/pqc/scopedChallenge.js'), './ssoProtocolPolicy': { BACKCHANNEL_PROTOCOL: 2 }, './ssoCrypto': require('../lib/ssoCrypto'), './ssoSignaturePolicy': require('../lib/ssoSignaturePolicy'), './pqApplicationAdapter': require('../lib/pqApplicationAdapter') },
   { process: { env: { SSO_ISSUER: issuer, OIDC_CLIENT_ID: client, OIDC_REDIRECT_URI: origin + '/auth/callback' } } });
  if (!legacy) oidc.installPqRuntime(pair.b.runtime, { issuer: client, peer: issuer, origin });
  const authorized = (req, res, next) => { guards.push('auth'); res.locals.user = { permission_level: 0 }; next(); };
@@ -89,13 +89,20 @@ test('explicit unconfigured legacy settings remain editable', async () => {
  } finally { await f.close(); }
 });
 
-test('SSO config publishes the directory URL only on native installations', async () => {
- for (const native of [true, false]) {
-  const f = await fixture({ native });
+test('SSO config keeps the business URL distinct from the public trust anchor on native and migrated clients', async () => {
+ for (const [native,legacy] of [[true,false],[false,false],[false,true]]) {
+  const f = await fixture({ native,legacy });
   try {
    const response = await fetch(f.base + '/api/sso/config');
    assert.equal(response.status, 200);
-   assert.equal((await response.json()).jwks, f.origin + (native ? '/pq-directory/v1/jwks' : '/.well-known/jwks.json'));
+   const config = await response.json();
+   assert.equal(config.jwks, f.origin + (native ? '/pq-directory/v1/jwks' : '/.well-known/jwks.json'));
+   if (legacy) { assert.equal(config.directory,null); continue; }
+   assert.equal(config.directory.jwks_uri, f.origin + '/pq-directory/v2/jwks');
+   assert.equal(config.directory.jwks.issuer, config.client_id);
+   assert.equal(config.directory.jwks.keys.length, 1);
+   assert.equal(config.directory.jwks.keys[0].alg, 'ML-DSA-87');
+   assert.deepEqual(Object.keys(config.directory.jwks.keys[0]).sort(), ['alg','kid','kty','pub','use']);
   } finally { await f.close(); }
  }
 });

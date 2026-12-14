@@ -1,12 +1,13 @@
 import { performance } from 'node:perf_hooks';
-import { decodeJwt } from 'jose';
+import { decodeJwt, decodeProtectedHeader } from 'jose';
 import { validateChallenge } from './challenge.js';
 import { DirectoryUnavailable } from './client.js';
 import { PqcValidationError, requirePqc } from './errors.js';
 import { publicKeyForRole } from './publicKey.js';
-import { MAX_READINESS_TOKEN_BYTES } from './readiness.js';
+import { MAX_READINESS_TOKEN_BYTES, READINESS_REQUEST_TYPE, SCOPED_READINESS_REQUEST_TYPE } from './readiness.js';
 import { PUBLIC_PQ_JWKS_PATH, READINESS_PATH } from './runtime.js';
-import { DIRECTORY_CHALLENGE_PATH, MAX_CHALLENGE_BYTES, MAX_DIRECTORY_KEYS, MAX_DIRECTORY_TOKEN_BYTES } from './schema.js';
+import { ROOT_JWKS_PATH, candidateIssuer, rootJwks } from './scopedChallenge.js';
+import { DIRECTORY_CHALLENGE_PATH, MAX_CHALLENGE_BYTES, MAX_SIGNED_CHALLENGE_BYTES, MAX_DIRECTORY_KEYS, MAX_DIRECTORY_TOKEN_BYTES, principal } from './schema.js';
 class HttpFault extends Error {
     status;
     code;
@@ -81,22 +82,12 @@ function send(response, status, type, body) {
     response.setHeader('x-content-type-options', 'nosniff');
     response.end(body);
 }
-/** Mount before business body parsers, setup gates and authentication middleware.
- * No DB, cookies, redirects, user data or raw exception payloads are involved.
- * Requester names only select a bounded rate bucket; they confer no authority. */
-export function createDirectoryHttpHandler(options) {
-    const runtime = options.runtime, now = options.now ?? (() => performance.now());
-    const globalLimit = options.globalPerMinute ?? 120, peerLimit = options.peerPerMinute ?? 30;
-    const publicLimit = options.publicPerMinute ?? 30;
-    const timeout = options.bodyTimeoutMs ?? 5_000;
-    requirePqc(Number.isSafeInteger(globalLimit) && globalLimit > 0 && globalLimit <= 1_000
-        && Number.isSafeInteger(peerLimit) && peerLimit > 0 && peerLimit <= globalLimit
-        && Number.isSafeInteger(publicLimit) && publicLimit > 0 && publicLimit <= 1_000
-        && Number.isSafeInteger(timeout) && timeout >= 10 && timeout <= 10_000, 'http_limits_invalid');
+// Separate the two public resources, anonymous verification work, and
+// accepted machine requests. Bucket count is bounded by the window budget.
+function minuteBudget(now, maximum, perPeer = maximum) {
     let window = now(), total = 0;
-    let publicWindow = window, publicTotal = 0;
     const peers = new Map();
-    const limit = (peer) => {
+    return (peer) => {
         const instant = now();
         if (!Number.isFinite(instant))
             throw new HttpFault(503, 'trust_unavailable');
@@ -105,65 +96,88 @@ export function createDirectoryHttpHandler(options) {
             total = 0;
             peers.clear();
         }
-        if (peer === undefined) {
-            if (++total > globalLimit)
+        if (total >= maximum)
+            throw new HttpFault(429, 'rate_limited');
+        if (peer !== undefined) {
+            const count = peers.get(peer) ?? 0;
+            if (count >= perPeer)
                 throw new HttpFault(429, 'rate_limited');
-            return;
+            peers.set(peer, count + 1);
         }
-        const bucket = peer === runtime.issuer || runtime.hasPeer(peer) ? peer : '<unknown>';
-        const count = (peers.get(bucket) ?? 0) + 1;
-        // Configured runtime has at most eight peers, self and one shared unknown bucket.
-        if (!peers.has(bucket) && peers.size >= 10)
-            throw new HttpFault(429, 'rate_limited');
-        peers.set(bucket, count);
-        if (count > peerLimit)
-            throw new HttpFault(429, 'rate_limited');
+        total++;
     };
-    const limitPublic = () => {
-        const instant = now();
-        if (!Number.isFinite(instant))
-            throw new HttpFault(503, 'trust_unavailable');
-        if (instant < publicWindow || instant - publicWindow >= 60_000) {
-            publicWindow = instant;
-            publicTotal = 0;
-        }
-        if (++publicTotal > publicLimit)
-            throw new HttpFault(429, 'rate_limited');
-    };
+}
+/** Mount before business body parsers, setup gates and authentication middleware.
+ * Requester names select a bounded rate bucket only. The runtime must verify
+ * the JWS using the pin for that requester before signing a scoped directory. */
+export function createDirectoryHttpHandler(options) {
+    const runtime = options.runtime, now = options.now ?? (() => performance.now());
+    const globalLimit = options.globalPerMinute ?? 120, peerLimit = options.peerPerMinute ?? 30;
+    const publicLimit = options.publicPerMinute ?? 30, rootLimit = options.rootPerMinute ?? 30;
+    const scopedLimit = options.scopedPerMinute ?? 4096;
+    const timeout = options.bodyTimeoutMs ?? 5_000;
+    requirePqc(Number.isSafeInteger(globalLimit) && globalLimit > 0 && globalLimit <= 1_000
+        && Number.isSafeInteger(peerLimit) && peerLimit > 0 && peerLimit <= globalLimit
+        && Number.isSafeInteger(publicLimit) && publicLimit > 0 && publicLimit <= 1_000
+        && Number.isSafeInteger(rootLimit) && rootLimit > 0 && rootLimit <= 1_000
+        && Number.isSafeInteger(scopedLimit) && scopedLimit > 0 && scopedLimit <= 16_384
+        && Number.isSafeInteger(timeout) && timeout >= 10 && timeout <= 10_000, 'http_limits_invalid');
+    const legacy = minuteBudget(now, globalLimit, peerLimit);
+    const scoped = minuteBudget(now, scopedLimit, peerLimit);
+    const publicKeys = minuteBudget(now, publicLimit), rootKeys = minuteBudget(now, rootLimit);
+    const inspectJson = minuteBudget(now, 2 * globalLimit);
+    const inspectChallenge = minuteBudget(now, 2 * scopedLimit);
+    const inspectReadiness = minuteBudget(now, 2 * (globalLimit + scopedLimit));
+    const inspectLegacyProof = minuteBudget(now, globalLimit, peerLimit);
     return async (request, response) => {
         const route = request.url;
-        if (![DIRECTORY_CHALLENGE_PATH, READINESS_PATH, PUBLIC_PQ_JWKS_PATH].includes(route ?? ''))
+        const isPublic = route === PUBLIC_PQ_JWKS_PATH || route === ROOT_JWKS_PATH;
+        if (!isPublic && route !== DIRECTORY_CHALLENGE_PATH && route !== READINESS_PATH)
             return false;
         try {
-            // Public discovery cannot consume the mTLS-protected machine budget,
-            // including malformed methods and already rate-limited public attempts.
-            if (route === PUBLIC_PQ_JWKS_PATH)
-                limitPublic();
+            const type = request.headers['content-type']?.split(';')[0]?.trim().toLowerCase();
+            const signed = type === 'application/jose';
+            if (route === ROOT_JWKS_PATH)
+                rootKeys();
+            else if (isPublic)
+                publicKeys();
+            else if (route === READINESS_PATH)
+                inspectReadiness();
+            else if (signed)
+                inspectChallenge();
             else
-                limit();
-            const expectedMethod = route === PUBLIC_PQ_JWKS_PATH ? 'GET' : 'POST';
+                inspectJson();
+            const expectedMethod = isPublic ? 'GET' : 'POST';
             if (request.method !== expectedMethod) {
                 response.setHeader('allow', expectedMethod);
                 throw new HttpFault(405, 'method_not_allowed');
             }
-            if (route === PUBLIC_PQ_JWKS_PATH) {
-                const result = await runtime.publicJwks();
-                requirePqc(Array.isArray(result.keys) && result.keys.length <= MAX_DIRECTORY_KEYS, 'public_jwks_unavailable');
-                const body = JSON.stringify({ keys: result.keys.map(key => publicKeyForRole(key, 'operational')) });
+            if (isPublic) {
+                let body;
+                if (route === ROOT_JWKS_PATH) {
+                    requirePqc(runtime.publicRootJwks, 'public_anchor_unavailable');
+                    const record = await runtime.publicRootJwks();
+                    requirePqc(record.issuer === runtime.issuer && Array.isArray(record.keys) && record.keys.length === 1, 'public_anchor_unavailable');
+                    body = JSON.stringify(rootJwks({ issuer: record.issuer, epoch: record.anchor_epoch, publicKey: record.keys[0] }));
+                }
+                else {
+                    const result = await runtime.publicJwks();
+                    requirePqc(Array.isArray(result.keys) && result.keys.length <= MAX_DIRECTORY_KEYS, 'public_jwks_unavailable');
+                    body = JSON.stringify({ keys: result.keys.map(key => publicKeyForRole(key, 'operational')) });
+                }
                 if (Buffer.byteLength(body) > MAX_DIRECTORY_TOKEN_BYTES)
                     throw new HttpFault(503, 'trust_unavailable');
                 send(response, 200, 'application/json', body);
                 return true;
             }
-            const contentType = request.headers['content-type'] ?? '';
-            const expectedType = route === DIRECTORY_CHALLENGE_PATH ? 'application/json' : 'application/jose';
             if (request.headers['content-encoding'] !== undefined
-                || contentType.split(';')[0]?.trim().toLowerCase() !== expectedType) {
+                || !(signed || (route === DIRECTORY_CHALLENGE_PATH && type === 'application/json'))) {
                 throw new HttpFault(415, 'unsupported_media_type');
             }
-            const text = await textBody(request, route === DIRECTORY_CHALLENGE_PATH ? MAX_CHALLENGE_BYTES : MAX_READINESS_TOKEN_BYTES, timeout);
+            const maxInput = route === READINESS_PATH ? MAX_READINESS_TOKEN_BYTES : signed ? MAX_SIGNED_CHALLENGE_BYTES : MAX_CHALLENGE_BYTES;
+            const text = await textBody(request, maxInput, timeout);
             let output;
-            if (route === DIRECTORY_CHALLENGE_PATH) {
+            if (route === DIRECTORY_CHALLENGE_PATH && !signed) {
                 let value;
                 try {
                     value = validateChallenge(JSON.parse(text));
@@ -171,25 +185,58 @@ export function createDirectoryHttpHandler(options) {
                 catch {
                     throw new HttpFault(400, 'request_invalid');
                 }
-                limit(value.requester);
-                if (value.issuer !== runtime.issuer || (value.requester !== runtime.issuer && !runtime.hasPeer(value.requester))) {
+                if (value.issuer !== runtime.issuer || value.requester === runtime.issuer || runtime.isManagedPeer?.(value.requester)
+                    || !runtime.hasPeer(value.requester))
                     throw new HttpFault(400, 'request_invalid');
-                }
+                legacy(value.requester);
                 output = await runtime.answerChallenge(value);
             }
-            else {
-                let claimedIssuer;
+            else if (route === DIRECTORY_CHALLENGE_PATH) {
+                let peer;
                 try {
-                    const claim = decodeJwt(text).iss;
-                    if (typeof claim !== 'string')
-                        throw new Error();
-                    claimedIssuer = claim;
+                    peer = candidateIssuer(text);
                 }
                 catch {
                     throw new HttpFault(400, 'request_invalid');
                 }
-                limit(claimedIssuer);
+                if (!runtime.answerScopedChallenge || peer === runtime.issuer)
+                    throw new HttpFault(400, 'request_invalid');
+                scoped(runtime.hasPeer(peer) ? peer : '<unknown>');
+                try {
+                    output = await runtime.answerScopedChallenge(text);
+                }
+                catch (error) {
+                    if (error?.code === 'ERR_JWS_SIGNATURE_VERIFICATION_FAILED')
+                        throw new HttpFault(400, 'request_invalid');
+                    throw error;
+                }
+            }
+            else {
+                let peer, version;
+                try {
+                    const header = decodeProtectedHeader(text);
+                    if (header.alg !== 'ML-DSA-65' ||
+                        (header.typ !== READINESS_REQUEST_TYPE && header.typ !== SCOPED_READINESS_REQUEST_TYPE))
+                        throw Error();
+                    peer = principal(decodeJwt(text).iss);
+                    version = header.typ === SCOPED_READINESS_REQUEST_TYPE ? 2 : 1;
+                }
+                catch {
+                    throw new HttpFault(400, 'request_invalid');
+                }
+                if (peer === runtime.issuer)
+                    throw new HttpFault(400, 'request_invalid');
+                if (version === 1 && (runtime.isManagedPeer?.(peer) || !runtime.hasPeer(peer)))
+                    throw new HttpFault(400, 'request_invalid');
+                if (version === 2)
+                    scoped(runtime.hasPeer(peer) ? peer : '<unknown>');
+                else
+                    inspectLegacyProof(peer);
                 output = await runtime.answerReadiness(text);
+                // Forged v1-looking JOSE traffic must not consume a legacy peer's
+                // challenge budget. This is charged only after signature verification.
+                if (version === 1)
+                    legacy(peer);
             }
             const maximum = route === DIRECTORY_CHALLENGE_PATH ? MAX_DIRECTORY_TOKEN_BYTES : MAX_READINESS_TOKEN_BYTES;
             if (typeof output !== 'string' || Buffer.byteLength(output) > maximum)

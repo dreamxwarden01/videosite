@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const { randomUUID, randomBytes } = require('node:crypto');
 const { once } = require('node:events');
 const { installationPlan, requirePolicy, prepare } = require('../services/pqInstall');
+const { canonicalDigest } = require('../lib/pqc/canonical.js');
 const { directoryApp } = require('./pq-install');
 
 const peer = 'https://sso.example.invalid';
@@ -37,7 +38,7 @@ test('operator setup requires opt-in, pinned HTTPS identity, independent secrets
 });
 
 test('native enrollment rejects IDs and hosts that DreamSSO cannot register', () => {
-    for (const client of ['Case', '_leading', 'trailing-', 'a.b', 'a'.repeat(65)]) {
+    for (const client of ['Case', 'constructor', '_leading', 'trailing-', 'a.b', 'a'.repeat(65)]) {
         assert.throws(() => installationPlan({ ...env, OIDC_CLIENT_ID: client }, { ...pins, issuer: client }));
     }
     for (const host of ['video.example.invalid:8080', '[::1]', 'invalid_.test', 'test..invalid']) {
@@ -50,9 +51,10 @@ test('a sealed native installation binds both roots, store, origin and identitie
     const plan = installationPlan(env, pins);
     const settings = { ...plan.settings, pq_install_identity: plan.identity };
     const status = { inbound: 'pq_only', outbound: 'pq_only', ready: true };
-    const runtime = { issuer: pins.issuer, peerStatus: async () => status };
+    const runtime = { issuer: pins.issuer, trustConfigDigest:canonicalDigest(pins), peerStatus: async () => status };
     const later = { ...env, VIDEOSITE_PQ_INSTALL: undefined, PQC_MIGRATION_OPERATION: randomUUID() };
     await verifyInstalledIdentity(later, pins, runtime, { ...settings, site_name: 'Renamed' });
+    await assert.rejects(verifyInstalledIdentity(later, pins, { ...runtime, trustConfigDigest:canonicalDigest({ ...pins, storeId:randomUUID() }) }, settings));
     for (const changes of [{ storeId: randomUUID() }, { ownAnchor: { epoch: '2' } },
         { peers: [{ ...pins.peers[0], anchor: { epoch: '2' } }] }]) {
         await assert.rejects(verifyInstalledIdentity(later, { ...pins, ...changes }, runtime, settings));
@@ -99,6 +101,8 @@ test('the first-run directory listener exposes no installer or application, even
     const status = async (path, method = 'GET') => (await fetch(base + path, { method })).status;
     assert.equal(await status('/healthz'), 200);
     assert.equal(await status('/pq-directory/v1/challenge', 'POST'), 200);
+    assert.equal(await status('/pq-directory/v2/jwks'), 200);
+    assert.equal(await status('/pq-directory/v2/jwks','POST'), 503);
     for (const path of ['/install', '/api/install/status', '/.well-known/jwks.json', '/auth/login', '/']) {
         assert.equal(await status(path), 503);
     }

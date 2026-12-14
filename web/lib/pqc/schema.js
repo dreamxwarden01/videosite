@@ -3,13 +3,19 @@ import { requirePqc } from './errors.js';
 import { publicKeyForRole } from './publicKey.js';
 import { SIGNATURE_PURPOSES } from './types.js';
 export const MAX_DIRECTORY_KEYS = 4;
+/** Only the v1 wire format carries a roster. Each v2 directory is a single relation. */
 export const MAX_DIRECTORY_PEERS = 8;
 export const MAX_REVOKED_KIDS = 32;
 export const MAX_DIRECTORY_PAYLOAD_BYTES = 18 * 1024;
 export const MAX_DIRECTORY_TOKEN_BYTES = 32 * 1024;
 export const MAX_CHALLENGE_BYTES = 1024;
+export const MAX_SIGNED_CHALLENGE_BYTES = 12 * 1024;
+export const SCOPED_DIRECTORY_CHALLENGE_TYPE = 'pq-directory-v2+jwt';
 export const DIRECTORY_CHALLENGE_TYPE = 'pq-directory-v1+jwt';
 export const DIRECTORY_CHALLENGE_PATH = '/pq-directory/v1/challenge';
+// The transport retains the protected ingress route. Wire v2 requires a signed
+// request, a different media type and distinct signed response types.
+export const SCOPED_DIRECTORY_CHALLENGE_PATH = DIRECTORY_CHALLENGE_PATH;
 export const MAX_COUNTER = 9223372036854775807n;
 export const MODES = ['legacy', 'both', 'pq_only'];
 export function record(value) {
@@ -74,6 +80,13 @@ export function peerPolicies(value) {
     }
     return result;
 }
+export function scopedPolicy(issuer, policies) {
+    const names = Object.keys(policies);
+    const recipient = names[0];
+    requirePqc(names.length === 1 && recipient !== undefined && recipient !== issuer
+        && policies[recipient]?.policy === 'pq_only', 'scoped_policy_invalid');
+    return recipient;
+}
 export function revokedKids(value) {
     requirePqc(Array.isArray(value) && value.length <= MAX_REVOKED_KIDS, 'revocation_limit');
     const result = value.map(kid);
@@ -82,19 +95,36 @@ export function revokedKids(value) {
 }
 export function validateDirectorySnapshot(value) {
     members(value, ['version', 'issuer', 'anchorEpoch', 'revision', 'keys', 'peers', 'revokedKids'], 'directory_shape');
-    requirePqc(value.version === 1, 'directory_version');
+    requirePqc(value.version === 1 || value.version === 2, 'directory_version');
     requirePqc(Array.isArray(value.keys) && value.keys.length <= MAX_DIRECTORY_KEYS, 'directory_key_limit');
     const keys = value.keys.map(keyEntry).sort((a, b) => a.publicKey.kid < b.publicKey.kid ? -1 : a.publicKey.kid > b.publicKey.kid ? 1 : 0);
     requirePqc(new Set(keys.map(key => key.publicKey.kid)).size === keys.length, 'directory_key_duplicate');
     const revoked = revokedKids(value.revokedKids);
     requirePqc(!keys.some(key => revoked.includes(key.publicKey.kid)), 'revoked_key_present');
-    const result = { version: 1, issuer: principal(value.issuer), anchorEpoch: counter(value.anchorEpoch),
+    const result = { version: value.version, issuer: principal(value.issuer), anchorEpoch: counter(value.anchorEpoch),
         revision: counter(value.revision), keys, peers: peerPolicies(value.peers), revokedKids: revoked };
+    if (result.version === 2)
+        scopedPolicy(result.issuer, result.peers);
     canonicalJson(result, { maxBytes: MAX_DIRECTORY_PAYLOAD_BYTES });
     return result;
 }
+/** An existing peer may be projected only when the original policy is already strict.
+ * Publishing the new revision and pinning its floor is a separate operator decision. */
+export function scopedDirectorySnapshot(value, peer, revision = value.revision) {
+    const source = validateDirectorySnapshot(value);
+    requirePqc(Object.hasOwn(source.peers, principal(peer)), 'directory_requester_unknown');
+    return validateDirectorySnapshot({ ...source, version: 2, revision, peers: { [peer]: source.peers[peer] } });
+}
 export function directoryDigest(value) {
-    return canonicalDigest(validateDirectorySnapshot(value), { maxBytes: MAX_DIRECTORY_PAYLOAD_BYTES });
+    const view = validateDirectorySnapshot(value);
+    // v1 digests are durable. Never reinterpret a v1 digest as a v2 pair, even
+    // for legacy issuers whose entire roster happened to contain one entry.
+    return view.version === 2 ? canonicalDigest({ domain: 'dreamsso/pair/v2', view })
+        : canonicalDigest(view, { maxBytes: MAX_DIRECTORY_PAYLOAD_BYTES });
+}
+export function directoryChallengeType(version) {
+    requirePqc(version === 1 || version === 2, 'directory_version');
+    return version === 2 ? SCOPED_DIRECTORY_CHALLENGE_TYPE : DIRECTORY_CHALLENGE_TYPE;
 }
 export function validateAnchor(value) {
     members(value, ['issuer', 'epoch', 'publicKey'], 'anchor_shape');
