@@ -38,7 +38,8 @@ test('required local bootstrap installs trusted providers once and serves self-c
     await f.controller.close(); assert.deepEqual(f.events.slice(-2), ['close', 'writers']);
 });
 test('required path/state/key/protocol failures remain503 and never fall back to legacy or setup', async () => {
-    for (const options of [{ pathsFailure: true }, { openFailure: true }, { unknownPeer: true }, { env: { SSO_BACKCHANNEL_PROTOCOL: '1' } },
+    for (const options of [{ legacy: true, env: { VIDEOSITE_PQ_INSTALL: '1', PQC_REQUIRED: undefined } },
+        { env: { VIDEOSITE_PQ_INSTALL: '0' } }, { pathsFailure: true }, { openFailure: true }, { unknownPeer: true }, { env: { SSO_BACKCHANNEL_PROTOCOL: '1' } },
         { env: { SETTINGS_SECRET_ENCRYPTION_KEY: '' } }, { env: { SETTINGS_SECRET_ENCRYPTION_KEY: 'not-hex' } }, { env: { OIDC_REDIRECT_URI: 'http://video.example.invalid/auth/callback' } }]) {
         const f = fixture(options); await assert.rejects(f.controller.start(), /pqc_runtime_unavailable/); assert.equal(f.controller.state, 'failed');
         const res = response(); await f.controller.middleware({ url: '/install?token=synthetic', method: 'GET' }, res, () => assert.fail('failure reached installer'));

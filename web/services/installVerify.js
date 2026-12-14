@@ -69,13 +69,18 @@ async function probeSelfJwks(baseUrl) {
 }
 
 // The real gate. Signs a roles.sync envelope with our registered client key and
-// posts it to the SSO. A 204 is the only way through the installer.
-async function verifyAndPublish() {
+// posts it to the SSO. V2 requires a signed completion for this exact catalog.
+async function verifyAndPublish({ pqInstall = false } = {}) {
     const protocol = oidc.backchannelProtocol();
+    if (pqInstall && protocol !== 2) throw Error('pq_install_protocol_required');
     const { reportRoles } = require('./ssoEvents');
     let payload, event;
     try {
-        event = await reportRoles();
+        // The offline installer owns the sole attempt. Do not wake a competing
+        // background sender before installation has been sealed.
+        event = pqInstall
+            ? await require('./ssoCatalogStore').createCatalogStore(require('../config/database').getPool()).snapshot({ force: true })
+            : await reportRoles();
         payload = event.payload;
     } catch (e) {
         return { ok: false, stage: 'roles', reason: 'roles_unavailable', detail: e.message };
@@ -96,7 +101,7 @@ async function verifyAndPublish() {
             body: new URLSearchParams({ event_token: token }),
             signal: AbortSignal.timeout(TIMEOUT_MS),
             ...(protocol === 2 ? { redirect: 'manual' } : {}),
-        });
+        }, pqInstall);
     } catch (e) {
         // Never reached the SSO at all — DNS, TLS, firewall, or (once the edge
         // enforces mTLS) a client certificate the edge refused.

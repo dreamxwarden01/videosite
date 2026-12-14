@@ -215,7 +215,7 @@ router.get('/api/install/probe-sso', async (req, res) => {
 });
 
 // --- step 4: mTLS client certificate (optional) -----------------------------
-// Same service the admin SSO pane uses — generate an ECDSA P-256 key here (it
+// Same service the admin SSO pane uses — generate an ECDSA P-384 key here (it
 // never leaves), hand out the CSR, take the signed certificate back.
 router.get('/api/install/mtls', async (_req, res) => {
     try {

@@ -31,13 +31,16 @@ test('actual installed boot asserts v2 schema after lenient migrations and canno
     const end = server.indexOf('\n    if (shuttingDown) return;', start);
     assert.ok(start > 0 && end > start);
     const code = '(async()=>{' + server.slice(start, end) + '})()';
-    for (const version of [1, 2]) {
-        let checked = 0;
-        const run = vm.runInNewContext(code, { process: { env: { DB_HOST: 'fixture', DB_NAME: 'fixture' } }, shuttingDown: false, safeError: () => 'synthetic', console: { error() {} },
-            require: id => ({ './db/migrations': { runMigrations: async () => { throw Error('migration_failed'); } },
+    for (const [version, required] of [[1, false], [2, false], [2, true]]) {
+        let checked = 0, strict;
+        const run = vm.runInNewContext(code, { pqBootstrap: { required }, process: { env: { DB_HOST: 'fixture', DB_NAME: 'fixture' } }, shuttingDown: false, safeError: () => 'synthetic', console: { error() {} },
+            require: id => ({ './db/migrations': { runMigrations: async options => { strict = options.strict; throw Error('migration_failed'); } },
                 './lib/ssoProtocolPolicy': { BACKCHANNEL_PROTOCOL: version }, './config/database': { getPool: () => ({}) },
                 './db/ssoEventV2Migration': { assertSsoEventV2Ready: async () => { checked++; throw Error('schema_missing'); } } })[id] });
-        if (version === 2) await assert.rejects(run, /schema_missing/); else await run;
-        assert.equal(checked, version === 2 ? 1 : 0);
+        if (required) await assert.rejects(run, /migration_failed/);
+        else if (version === 2) await assert.rejects(run, /schema_missing/);
+        else await run;
+        assert.equal(strict, required);
+        assert.equal(checked, !required && version === 2 ? 1 : 0);
     }
 });

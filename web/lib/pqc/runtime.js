@@ -2,6 +2,8 @@ import { assertHostTimeReady, configuredHostTimeReadyPath } from './hostTimeRead
 import { stateIoFaulted, StateFileError } from './stateFile.js';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { canonicalDigest } from './canonical.js';
+import { bootstrapFingerprint } from './bootstrap.js';
 import { decodeJwt, decodeProtectedHeader, jwtVerify } from 'jose';
 import { ChallengeBook } from './challenge.js';
 import { DirectoryClient, DirectoryUnavailable } from './client.js';
@@ -9,13 +11,13 @@ import { requireFreshDirectory } from './clock.js';
 import { DurableState } from './durableState.js';
 import { PqcValidationError, requirePqc } from './errors.js';
 import { createLinuxClockGuard } from './linuxClock.js';
-import { LocalPublisher } from './localPublisher.js';
+import { LocalPublisher, memberState } from './localPublisher.js';
 import { publicKeyManagementStatus } from './keyManagement.js';
 import { PreparedRotationStore } from './preparedRotation.js';
 import { RotationDriver } from './rotationDriver.js';
 import { strongerMode, validateTrustFloor } from './policy.js';
 import { importPublicKey } from './publicKey.js';
-import { MAX_READINESS_TOKEN_BYTES, beginReadiness, signReadinessReply, verifyReadinessReply, verifyReadinessRequest } from './readiness.js';
+import { requireFreshVerifiedReadinessProof, MAX_READINESS_TOKEN_BYTES, beginReadiness, signReadinessReply, verifyReadinessReply, verifyReadinessRequest } from './readiness.js';
 import { loadRuntimeTrustConfig, validateRuntimeTrustConfig } from './runtimeConfig.js';
 import { servingInstance as actualServingInstance } from './servingInstance.js';
 import { requiredSigningPurposes } from './serviceProfile.js';
@@ -116,11 +118,15 @@ export class PqRuntime {
     #readinessControllers = new Set();
     #closed = false;
     #closing;
+    #trustConfigDigest;
+    get trustConfigDigest() { return this.#trustConfigDigest; }
+    #membership;
     #ports;
     constructor(ports) {
         this.#ports = ports;
         requiredSigningPurposes(ports.serviceProfile);
         const config = validateRuntimeTrustConfig(ports.config);
+        this.#trustConfigDigest = canonicalDigest(config);
         this.issuer = config.issuer;
         this.serving = servingInstance(ports.serving);
         this.#peers = config.peers;
@@ -147,19 +153,30 @@ export class PqRuntime {
         this.open();
         if (issuer === this.issuer)
             return this.#ownClient;
-        requirePqc(this.#peers.some(peer => peer.issuer === issuer), 'runtime_peer_unknown');
+        requirePqc(this.hasPeer(issuer), 'runtime_peer_unknown');
         return this.#peerClient;
     }
-    hasPeer(issuer) { return this.#peers.some(peer => peer.issuer === issuer); }
+    peerIds() { return this.#peers.map(peer => peer.issuer); }
+    hasPeer(issuer) {
+        return memberState(this.#membership, issuer) === 'active' && this.#peers.some(peer => peer.issuer === issuer);
+    }
     peerOrigin(issuer) {
         this.open();
         const peer = this.#peers.find(value => value.issuer === issuer);
-        requirePqc(peer, 'runtime_peer_unknown');
+        requirePqc(peer && this.hasPeer(issuer), 'runtime_peer_unknown');
         return peer.origin;
     }
     async initializeLocal() {
         this.open();
-        await this.#ports.publisher.inspectLocal();
+        const local = await this.#ports.publisher.inspectLocal();
+        if (local.membership) {
+            requirePqc(local.membership.pinsDigest === this.#trustConfigDigest, 'runtime_membership_conflict');
+        }
+        if (this.#ports.serviceProfile === 'sso') {
+            requirePqc(this.#peers.length === Object.keys(local.snapshot.peers).length &&
+                this.#peers.every(peer => Object.hasOwn(local.snapshot.peers, peer.issuer)), 'runtime_membership_conflict');
+        }
+        this.#membership = local.membership;
         this.#ports.publisherFloor.read();
         for (const peer of this.#peers) {
             const floor = validateTrustFloor((await this.#ports.floors.read(peer.issuer)).floor);
@@ -187,6 +204,24 @@ export class PqRuntime {
         await this.#ports.publisher.readPublic();
         await this.#ownClient.getBusinessDirectory(this.issuer);
     }
+    /** Local evidence only. Never infer fresh reachability or authorize a signature from this display. */
+    async peerStatus(issuer) {
+        this.open();
+        const peer = this.#peers.find(item => item.issuer === issuer);
+        requirePqc(peer, 'runtime_peer_unknown');
+        const local = await this.#ports.publisher.inspectLocal();
+        const received = validateTrustFloor((await this.#ports.floors.read(issuer)).floor);
+        requirePqc(received.issuer === issuer && received.anchorEpoch === peer.anchor.epoch, 'receiver_floor_pin_mismatch');
+        const inbound = received.peers[this.issuer]?.policy ?? null;
+        const outbound = local.snapshot.peers[issuer]?.policy ?? null;
+        const selected = requiredSigningPurposes(this.#ports.serviceProfile).map(purpose => local.issuance?.[issuer]?.[purpose]);
+        const state = memberState(local.membership, issuer);
+        const ready = state === 'active' && local.reconciliation === 'serve' && inbound === 'pq_only' && outbound === 'pq_only'
+            && received.revision !== '0' && selected.every(kid => typeof kid === 'string');
+        return { issuer, state, origin: peer.origin, fingerprint: bootstrapFingerprint(peer.anchor), anchorEpoch: peer.anchor.epoch,
+            inbound, outbound, ready, receivedRevision: received.revision, publishedRevision: local.snapshot.revision,
+            signingKids: [...new Set(selected.filter((kid) => typeof kid === 'string'))] };
+    }
     async keyStatus(operationId) {
         this.open();
         for (let attempt = 0; attempt < 2; attempt++) {
@@ -211,7 +246,7 @@ export class PqRuntime {
         this.open();
         requirePqc(this.#ports.rotation, 'rotation_unavailable');
         const snapshot = await this.#ports.publisher.readPublic();
-        const peers = Object.keys(snapshot.peers).sort();
+        const peers = Object.keys(snapshot.peers).filter(id => memberState(this.#membership, id) === 'active').sort();
         requirePqc(peers.length > 0 && peers.every(peer => this.hasPeer(peer)), 'rotation_peer_unavailable');
         const purposes = [...requiredSigningPurposes(this.#ports.serviceProfile)];
         return this.#ports.rotation.start({ operationId, peers, purposes });
@@ -224,6 +259,7 @@ export class PqRuntime {
     async signer(peer, purpose) {
         this.open();
         principal(peer);
+        requirePqc(memberState(this.#membership, peer) === 'active', 'runtime_peer_inactive');
         await this.#ports.publisher.readPublic();
         if (purpose !== 'key-readiness')
             await this.#ownClient.getBusinessDirectory(this.issuer);
@@ -241,6 +277,7 @@ export class PqRuntime {
     async pair(issuer, peer, readiness = false) {
         if (issuer === this.issuer)
             await this.#ports.publisher.readPublic();
+        requirePqc(memberState(this.#membership, peer) === 'active', 'runtime_peer_inactive');
         const client = this.client(issuer);
         const value = readiness ? await client.getVerified(issuer) : await client.getBusinessDirectory(issuer);
         const floor = validateTrustFloor((await this.#ports.floors.read(issuer)).floor);
@@ -415,6 +452,20 @@ export class PqRuntime {
             this.open();
             return proof;
         }
+    }
+    /** A rotation ACK may legally be signed by a staged responder. Registration
+     * instead requires that very signer to be active for every required purpose
+     * in the authenticated snapshot to which the reply committed. */
+    async assertPeerActivation(peer, proof, purposes) {
+        requireFreshVerifiedReadinessProof(proof);
+        requirePqc(proof.binding.issuer === this.issuer && proof.binding.peer === peer && proof.binding.phase === 'active'
+            && this.hasPeer(peer) && purposes.length > 0, 'runtime_activation_binding');
+        const { value } = await this.pair(peer, this.issuer);
+        const snapshot = value.snapshot;
+        const key = snapshot.keys.find(item => item.publicKey.kid === proof.responderKeyId);
+        requirePqc(snapshot.revision === proof.binding.responderRevision && value.contentDigest === proof.binding.responderDigest
+            && snapshot.anchorEpoch === proof.responderAnchorEpoch && snapshot.peers[this.issuer]?.policy === 'pq_only'
+            && key?.state === 'active' && purposes.every(purpose => key.purposes.includes(purpose)), 'runtime_activation_incomplete');
     }
     async performReadiness(peer, phase, options = {}) {
         const pending = await this.prepareReadiness(peer, phase), pin = this.#peers.find(value => value.issuer === peer);

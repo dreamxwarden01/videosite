@@ -7,8 +7,10 @@ const { loadRuntimeTrustConfig } = require('./pqc/runtimeConfig.js');
 const { requirePqc } = require('./pqc/errors.js');
 /** No cache, migrations, web startup or database connections at construction. */
 async function createOperatorEnvironment() {
-    const env = existingOperatorEnv(['SETTINGS_SECRET_ENCRYPTION_KEY', 'OIDC_CLIENT_ID', 'SSO_ISSUER', 'OIDC_REDIRECT_URI', 'SSO_BACKCHANNEL_PROTOCOL', 'DB_HOST', 'DB_PORT', 'DB_USER', 'DB_PASSWORD', 'DB_NAME'], process.env, true);
+    const env = existingOperatorEnv(['VIDEOSITE_PQ_INSTALL', 'SSO_INTERNAL', 'SETTINGS_SECRET_ENCRYPTION_KEY', 'OIDC_CLIENT_ID', 'SSO_ISSUER', 'OIDC_REDIRECT_URI', 'SSO_BACKCHANNEL_PROTOCOL', 'DB_HOST', 'DB_PORT', 'DB_USER', 'DB_PASSWORD', 'DB_NAME'], process.env, true);
+    requirePqc(env.VIDEOSITE_PQ_INSTALL === undefined || env.VIDEOSITE_PQ_INSTALL === '1', 'operator_configuration_unavailable');
     requirePqc(env.SSO_BACKCHANNEL_PROTOCOL === '2' && env.SSO_ISSUER, 'operator_configuration_unavailable');
+    if (env.VIDEOSITE_PQ_INSTALL === '1') require('./pqInstallIdentity').nativeIdentity(env);
     const redirect = new URL(env.OIDC_REDIRECT_URI);
     requirePqc(redirect.pathname === '/auth/callback', 'operator_identity_mismatch');
     const key = existingOperatorKek(env.SETTINGS_SECRET_ENCRYPTION_KEY); delete env.SETTINGS_SECRET_ENCRYPTION_KEY;
@@ -37,7 +39,7 @@ async function createOperatorEnvironment() {
         finally { head?.fill(0); }
     });
     try {
-        app = createOperatorApplication({ service: 'videosite', env, origin: operatorOrigin(env.OIDC_REDIRECT_URI), expectedIssuer: env.OIDC_CLIENT_ID || 'videosite', sealing: { mode: 'aes-256-gcm', key }, transport: transport.request, close: () => transport.close() }); return app;
+        app = createOperatorApplication({ service: 'videosite', env, requirePqOnly: env.VIDEOSITE_PQ_INSTALL === '1', origin: operatorOrigin(env.OIDC_REDIRECT_URI), expectedIssuer: env.OIDC_CLIENT_ID || 'videosite', sealing: { mode: 'aes-256-gcm', key }, transport: transport.request, close: () => transport.close() }); return app;
     } catch (error) { await transport.close(); throw error; } finally { key.fill(0); }
 }
 module.exports = { createOperatorEnvironment };

@@ -163,4 +163,22 @@ async function outboundIdentity() {
   return { cert, key };
 }
 
-module.exports = { getStatus, startSetup, installCert, setEnforce, reset, outboundIdentity };
+// First-run operator commands commit these rows atomically with the install
+// binding. Never pass the plaintext private key across this interface.
+async function createInstallRequest() {
+  const { encryptSettingValue } = require('./settingsEncryption');
+  const { privateKeyPem, csrPem } = await genKeyAndCsr(randomCn());
+  return { sealedKey: encryptSettingValue(privateKeyPem), csr: csrPem };
+}
+function checkInstallCertificate(pem, sealedKey) {
+  const { isEncrypted, decryptSettingValue } = require('./settingsEncryption');
+  if (!isEncrypted(sealedKey)) throw Error('pq_install_key_invalid');
+  const result = validateCertAgainstKey(pem, decryptSettingValue(sealedKey));
+  if (!result.ok) throw Error('pq_install_certificate_invalid');
+  const leaf = new X509Certificate(result.chain);
+  if (leaf.publicKey.asymmetricKeyDetails?.namedCurve !== 'secp384r1' || Date.parse(leaf.validFrom) > Date.now())
+    throw Error('pq_install_certificate_invalid');
+  return { cert: result.chain, cn: certInfo(result.chain).cn || '' };
+}
+
+module.exports = { getStatus, startSetup, installCert, setEnforce, reset, outboundIdentity, createInstallRequest, checkInstallCertificate };

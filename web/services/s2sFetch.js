@@ -8,13 +8,14 @@ const { outboundIdentity } = require('./mtlsService');
 
 let cached = null; // { agent, sig }
 
-async function s2sFetch(url, init) {
+async function s2sFetch(url, init, requireIdentity = false) {
   const id = await outboundIdentity();
   if (!id) {
     if (cached) {
       cached.agent.close().catch(() => {});
       cached = null;
     }
+    if (requireIdentity) throw Error('client_identity_unavailable');
     return fetch(url, init);
   }
   if (!cached || cached.sig !== id.cert) {

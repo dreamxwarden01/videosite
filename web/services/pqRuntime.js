@@ -30,6 +30,8 @@ function createPqBootstrap({ env = process.env, loadCore = loadCanonicalCore,
         starting = (async () => {
             state = 'starting'; core = await loadCore();
             const paths = core.configuredTrustPaths(env);
+            if (env.VIDEOSITE_PQ_INSTALL !== undefined &&
+                (env.VIDEOSITE_PQ_INSTALL !== '1' || env.PQC_REQUIRED !== '1' || !paths)) throw unavailable();
             if (!paths) { state = 'legacy'; return; }
             required = true;
             if (env.SSO_BACKCHANNEL_PROTOCOL !== '2') throw unavailable();
@@ -60,6 +62,11 @@ function createPqBootstrap({ env = process.env, loadCore = loadCanonicalCore,
         quiesceRotations() { scheduler?.quiesce(); },
         get required() { return required; },
         get state() { return state; },
+        async verifyInstalledIdentity(settings) {
+            if (state !== 'ready' || !required || !runtime) throw unavailable();
+            const pins = core.loadRuntimeTrustConfig(core.configuredTrustPaths(env).file);
+            await require('../lib/pqInstallIdentity').verifyInstalledIdentity(env, pins, runtime, settings);
+        },
         async middleware(req, res, next) {
             try { await start(); } catch { return sendUnavailable(res); }
             if (state !== 'ready' && state !== 'legacy') return sendUnavailable(res);

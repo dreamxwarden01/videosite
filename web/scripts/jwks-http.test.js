@@ -5,10 +5,10 @@ const http = require('node:http');
 const express = require('express');
 const { publicJwksRouter } = require('../routes/publicJwks');
 
-async function fixture(readKeys, use) {
+async function fixture(readKeys, use, native) {
     const app = express();
     app.disable('etag');
-    app.use(publicJwksRouter(readKeys));
+    app.use(publicJwksRouter(readKeys, native));
     // Matches server ordering: parsing and installation/session processing come later.
     app.use(express.json({ limit: '1kb' }));
     let gated = 0;
@@ -69,4 +69,16 @@ test('missing public keys remain an uncached error and do not prevent later succ
         fail = false;
         const available = await request();assert.equal(available.status, 200);assert.equal(available.headers['cache-control'], 'public, max-age=120, must-revalidate');
     });
+});
+
+test('native PQ installations return a non-cacheable 404 without resolving a legacy key', async () => {
+    let reads = 0;
+    await fixture(async () => { reads++; }, async request => {
+        for (const method of ['GET', 'HEAD', 'POST']) {
+            const response = await request(method);
+            assert.equal(response.status, 404);
+            assert.equal(response.headers['cache-control'], 'no-store');
+        }
+        assert.equal(reads, 0);
+    }, () => true);
 });

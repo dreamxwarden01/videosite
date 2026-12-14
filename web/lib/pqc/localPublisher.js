@@ -15,6 +15,9 @@ import { counter, digest, directoryDigest, kid, members, principal, record, serv
 import { SIGNATURE_PURPOSES } from './types.js';
 export const RETIRING_KEY_RETENTION_MS = 24 * 60 * 60 * 1000;
 export const BUSINESS_PURPOSES = SIGNATURE_PURPOSES.filter(purpose => purpose !== 'key-readiness');
+export function memberState(membership, issuer) {
+    return membership?.removed.includes(issuer) ? 'removed' : membership?.suspended.includes(issuer) ? 'suspended' : 'active';
+}
 const hash = (value) => createHash('sha256').update(value).digest('hex');
 const uuid = (value) => typeof value === 'string'
     && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value);
@@ -154,7 +157,7 @@ function retirement(value) {
         bootId: value.bootId, retiredAtMonotonicMs: Number(value.retiredAtMonotonicMs) };
 }
 function validatePublisherState(value) {
-    members(value, ['version', 'snapshot', 'issuance', 'retirements', 'rotation', 'lastRotation', 'lastMutation'], 'publisher_state_shape');
+    members(value, ['version', 'snapshot', 'issuance', 'retirements', 'rotation', 'lastRotation', 'lastMutation', ...(record(value) && Object.hasOwn(value, 'membership') ? ['membership'] : [])], 'publisher_state_shape');
     requirePqc(value.version === 1, 'publisher_state_version');
     const snapshot = validateDirectorySnapshot(value.snapshot);
     requirePqc(record(value.issuance) && same(Object.keys(value.issuance).sort(), Object.keys(snapshot.peers).sort()), 'publisher_issuance_peers');
@@ -189,11 +192,21 @@ function validatePublisherState(value) {
     let lastMutation = null;
     if (value.lastMutation !== null) {
         members(value.lastMutation, ['id', 'kind', 'requestDigest', 'sourceGeneration', 'sourceDigest'], 'publisher_mutation_shape');
-        requirePqc(uuid(value.lastMutation.id) && ['stage', 'ack', 'activate', 'switch', 'retire', 'prune', 'revoke', 'policy'].includes(String(value.lastMutation.kind)), 'publisher_operation_invalid');
+        requirePqc(uuid(value.lastMutation.id) && ['stage', 'ack', 'activate', 'switch', 'retire', 'prune', 'revoke', 'policy', 'membership'].includes(String(value.lastMutation.kind)), 'publisher_operation_invalid');
         lastMutation = { id: value.lastMutation.id, kind: value.lastMutation.kind,
             requestDigest: digest(value.lastMutation.requestDigest), sourceGeneration: counter(value.lastMutation.sourceGeneration, true), sourceDigest: digest(value.lastMutation.sourceDigest) };
     }
     const result = { version: 1, snapshot, issuance, retirements, rotation: current, lastRotation: last, lastMutation };
+    if (Object.hasOwn(value, 'membership')) {
+        const meta = value.membership;
+        members(meta, ['pinsDigest', 'suspended', 'removed'], 'publisher_membership_shape');
+        requirePqc(Array.isArray(meta.suspended) && Array.isArray(meta.removed), 'publisher_membership_shape');
+        const suspended = meta.suspended.map(principal), removed = meta.removed.map(principal);
+        const blocked = [...suspended, ...removed];
+        requirePqc(new Set(blocked).size === blocked.length && blocked.every(peer => Object.hasOwn(snapshot.peers, peer) && snapshot.peers[peer].policy === 'pq_only'
+            && BUSINESS_PURPOSES.every(purpose => issuance[peer][purpose] === null) && !current?.peers.includes(peer)), 'publisher_membership_invalid');
+        result.membership = { pinsDigest: digest(meta.pinsDigest), suspended, removed };
+    }
     canonicalJson(result, { maxBytes: PRIVATE_STATE_MAX_BYTES });
     return result;
 }
@@ -347,7 +360,7 @@ export class LocalPublisher {
     async inspectLocal() {
         const loaded = await this.#load();
         try {
-            return { generation: loaded.store.generation, digest: loaded.digest, snapshot: clone(loaded.state.snapshot),
+            return { ...(loaded.state.membership ? { membership: clone(loaded.state.membership) } : {}), issuance: clone(loaded.state.issuance), generation: loaded.store.generation, digest: loaded.digest, snapshot: clone(loaded.state.snapshot),
                 reconciliation: publisherReconciliation(loaded.state.snapshot, this.#floor().value) };
         }
         finally {
@@ -367,6 +380,7 @@ export class LocalPublisher {
     }
     #selected(state, peer, purpose) {
         requirePqc(Object.hasOwn(state.snapshot.peers, principal(peer)) && SIGNATURE_PURPOSES.includes(purpose), 'publisher_signature_context');
+        requirePqc(memberState(state.membership, peer) === 'active', 'publisher_peer_inactive');
         if (purpose !== 'key-readiness') {
             const selected = state.issuance[peer][purpose];
             requirePqc(!record(selected), 'publisher_issuance_blocked');
@@ -543,6 +557,46 @@ export class LocalPublisher {
             }
         }
     }
+    /** Operator-only, under maintenance admission. All changes preserve the directory root,
+     * historical peer floors and revocations. No peer inherits another peer's issuance. */
+    async changePeer(input) {
+        const { change, prepare, guard } = input, peer = principal(input.peer);
+        const previousPinsDigest = digest(input.previousPinsDigest), pinsDigest = digest(input.pinsDigest);
+        requirePqc(['add', 'suspend', 'resume', 'remove'].includes(change) && (change === 'add') === (previousPinsDigest !== pinsDigest), 'publisher_membership_invalid');
+        const check = () => {
+            guard();
+            requirePqc(validateClockReading(this.#options.clock.read()).wallTimeTrusted, 'time_uncertain');
+        };
+        check();
+        return this.#mutate('membership', input, { peer, change, previousPinsDigest, pinsDigest }, async (loaded) => {
+            const state = loaded.state;
+            requirePqc(!state.rotation && peer !== state.snapshot.issuer, 'publisher_rotation_busy');
+            const metadata = state.membership ?? { pinsDigest: previousPinsDigest, suspended: [], removed: [] };
+            requirePqc(metadata.pinsDigest === previousPinsDigest, 'publisher_membership_conflict');
+            const prior = memberState(metadata, peer);
+            const known = Object.hasOwn(state.snapshot.peers, peer);
+            if (change === 'add') {
+                requirePqc(!known && !Object.hasOwn(Object.prototype, peer), 'publisher_peer_exists');
+                state.snapshot.peers[peer] = { policy: 'pq_only' };
+            }
+            else {
+                requirePqc(known && state.snapshot.peers[peer].policy === 'pq_only' &&
+                    prior === (change === 'suspend' ? 'active' : 'suspended'), 'publisher_peer_transition');
+                if (change === 'suspend')
+                    metadata.suspended.push(peer);
+                else
+                    metadata.suspended = metadata.suspended.filter(item => item !== peer);
+                if (change === 'remove')
+                    metadata.removed.push(peer);
+            }
+            state.membership = { ...metadata, pinsDigest };
+            state.issuance[peer] = Object.fromEntries(BUSINESS_PURPOSES.map(purpose => [purpose, null]));
+            this.#publish(state);
+            check();
+            await prepare();
+            return check;
+        });
+    }
     async stage(input) {
         input = { ...input };
         const slot = await validatePrivateSlot(input.slot);
@@ -556,7 +610,7 @@ export class LocalPublisher {
                 requirePqc(state.rotation === null && state.snapshot.keys.length < MAX_DIRECTORY_KEYS, 'publisher_rotation_busy');
                 requirePqc(!state.snapshot.keys.some(key => key.publicKey.kid === slot.publicJwk.kid)
                     && !state.snapshot.revokedKids.includes(slot.publicJwk.kid), 'publisher_key_reused');
-                requirePqc(peers.every(peer => Object.hasOwn(state.snapshot.peers, peer)), 'publisher_peer_missing');
+                requirePqc(peers.every(peer => Object.hasOwn(state.snapshot.peers, peer) && memberState(state.membership, peer) === 'active'), 'publisher_peer_missing');
                 state.snapshot.keys.push({ publicKey: slot.publicJwk, state: 'staged', purposes: [...allowed, 'key-readiness'].sort() });
                 loaded.store.slots.push({ ...slot, privateDer: Buffer.from(slot.privateDer) });
                 this.#publish(state);

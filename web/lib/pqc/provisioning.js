@@ -46,13 +46,14 @@ function clock(value) {
 }
 function request(value, mode) {
     try {
-        members(value, ['version', 'issuer', 'storeId', 'operationId', 'origin', 'peers', 'sealingMode', 'clockBaseline'], 'provision_request_shape');
+        const strict = !!value && typeof value === 'object' && 'pqOnly' in value && value.pqOnly === true;
+        members(value, ['version', 'issuer', 'storeId', 'operationId', 'origin', 'peers', 'sealingMode', 'clockBaseline', ...(strict ? ['pqOnly'] : [])], 'provision_request_shape');
         if (value.version !== 1 || !uuid(value.storeId) || !uuid(value.operationId) || value.sealingMode !== mode || !Array.isArray(value.peers) || !value.peers.length || value.peers.length > 8)
             return fail('provision_input_invalid');
         const issuer = principal(value.issuer), peers = value.peers.map(item => { members(item, ['issuer', 'origin'], 'provision_peer_shape'); return { issuer: principal(item.issuer), origin: origin(item.origin) }; }).sort((a, b) => a.issuer < b.issuer ? -1 : a.issuer > b.issuer ? 1 : 0);
         if (new Set(peers.map(peer => peer.issuer)).size !== peers.length || peers.some(peer => peer.issuer === issuer))
             return fail('provision_input_invalid');
-        return { version: 1, issuer, storeId: value.storeId, operationId: value.operationId, origin: origin(value.origin), peers, sealingMode: mode, clockBaseline: clock(value.clockBaseline) };
+        return { version: 1, issuer, storeId: value.storeId, operationId: value.operationId, origin: origin(value.origin), peers, ...(strict ? { pqOnly: true } : {}), sealingMode: mode, clockBaseline: clock(value.clockBaseline) };
     }
     catch (error) {
         if (error instanceof ProvisioningError)
@@ -164,7 +165,7 @@ export class InitialProvisioner {
             const snapshot = validateDirectorySnapshot(store.state.snapshot);
             if (snapshot.issuer !== value.issuer || snapshot.anchorEpoch !== '1' || !equal(store.state, initialPublisherState(snapshot))
                 || !equal(Object.keys(snapshot.peers).sort(), value.peers.map(peer => peer.issuer).sort())
-                || Object.values(snapshot.peers).some(peer => peer.policy !== 'legacy'))
+                || Object.values(snapshot.peers).some(peer => peer.policy !== (value.pqOnly ? 'pq_only' : 'legacy')))
                 return fail('provision_conflict');
             const anchor = { issuer: value.issuer, epoch: '1', publicKey: store.slots[0].publicJwk };
             const receipt = { version: 1, operationId: value.operationId, requestDigest: canonicalDigest(value), purposeHash: hash(bytes), anchorFingerprint: bootstrapFingerprint(anchor) };
@@ -245,7 +246,7 @@ export class InitialProvisioner {
             slot = await this.#generate();
             if (slot.role !== 'directory')
                 return fail('provision_conflict');
-            const snapshot = { version: 1, issuer: value.issuer, anchorEpoch: '1', revision: '1', keys: [], peers: Object.fromEntries(value.peers.map(peer => [peer.issuer, { policy: 'legacy' }])), revokedKids: [] };
+            const snapshot = { version: 1, issuer: value.issuer, anchorEpoch: '1', revision: '1', keys: [], peers: Object.fromEntries(value.peers.map(peer => [peer.issuer, { policy: value.pqOnly ? 'pq_only' : 'legacy' }])), revokedKids: [] };
             const store = { version: 1, issuer: value.issuer, storeId: value.storeId, generation: '0', state: initialPublisherState(snapshot), slots: [slot] };
             bytes = await encodePrivateStore(store, this.#binding(value));
             this.#open();
@@ -269,7 +270,8 @@ export class InitialProvisioner {
     }
     #floors(value, pins) {
         const paths = runtimeStatePaths(this.#directory, value.issuer);
-        const floor = (issuer, epoch) => ({ version: 1, issuer, anchorEpoch: epoch, revision: '0', contentDigest: null, peers: {}, revokedKids: [] });
+        const floor = (issuer, epoch) => ({ version: 1, issuer, anchorEpoch: epoch, revision: '0', contentDigest: null,
+            peers: value.pqOnly && issuer !== value.issuer ? { [value.issuer]: { policy: 'pq_only' } } : {}, revokedKids: [] });
         const rows = [
             { file: paths.publisher, binding: { issuer: value.issuer, storeId: value.storeId, kind: 'publisher-floor' }, value: floor(value.issuer, '1'), validate: validateTrustFloor },
             { file: paths.clock, binding: { issuer: value.issuer, storeId: value.storeId, kind: 'clock-floor' }, value: { version: 1, bootId: value.clockBaseline.bootId, monotonicMs: value.clockBaseline.monotonicMs, wallTimeMs: value.clockBaseline.wallTimeMs, lowerBoundMs: value.clockBaseline.wallTimeMs }, validate: validateClockFloor },

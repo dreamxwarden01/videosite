@@ -89,7 +89,9 @@ export function createOperatorApplication(input) {
     requirePqc(input.env.NODE_TLS_REJECT_UNAUTHORIZED !== '0' && /^[a-f0-9]{40}$/.test(input.env.PQC_BUILD_ID ?? ''), 'operator_configuration_unavailable');
     const sealing = input.sealing.mode === 'aes-256-gcm' ? { mode: 'aes-256-gcm', key: Uint8Array.from(input.sealing.key) } : { mode: 'os-protected' };
     let closed;
-    const values = { service: input.service, ...configured, origin: operatorOrigin(input.origin), ...(input.expectedIssuer ? { expectedIssuer: input.expectedIssuer } : {}), build: input.env.PQC_BUILD_ID, sealing,
+    if (input.expectedTrustConfigDigest !== undefined)
+        requirePqc(/^[a-f0-9]{64}$/.test(input.expectedTrustConfigDigest), 'operator_pin_change');
+    const values = { service: input.service, expectedTrustConfigDigest: input.expectedTrustConfigDigest, requirePqOnly: input.requirePqOnly === true, ...configured, origin: operatorOrigin(input.origin), ...(input.expectedIssuer ? { expectedIssuer: input.expectedIssuer } : {}), build: input.env.PQC_BUILD_ID, sealing,
         assertQuiesced: (operationId) => { requirePqc(input.env.PQC_MIGRATION_OPERATION === operationId, 'operator_quiescence_required'); requirePqc(readMigrationAdmission(input.env.PQC_MIGRATION_FILE ?? '/pq-migration/admission.json', operationId).phase === 'attest', 'operator_quiescence_required'); },
         transport: input.transport, close: () => closed ??= Promise.resolve().then(async () => { try {
             await input.close();

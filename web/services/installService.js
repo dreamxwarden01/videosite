@@ -25,6 +25,11 @@ async function setupDatabase(host, port, user, password, dbName) {
     await conn.execute(`CREATE DATABASE IF NOT EXISTS \`${dbName}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`);
     await conn.changeUser({ database: dbName });
 
+    await applyBaseline(conn);
+    await conn.end();
+}
+
+async function applyBaseline(conn) {
     // Read and execute schema
     const schemaPath = path.join(__dirname, '..', 'db', 'schema.sql');
     const schema = fs.readFileSync(schemaPath, 'utf8');
@@ -34,8 +39,6 @@ async function setupDatabase(host, port, user, password, dbName) {
     const seedPath = path.join(__dirname, '..', 'db', 'seed.sql');
     const seed = fs.readFileSync(seedPath, 'utf8');
     await conn.query(seed);
-
-    await conn.end();
 }
 
 function generateSessionSecret() {
@@ -117,6 +120,7 @@ async function markInstalled(host, port, user, password, dbName) {
 module.exports = {
     testDatabaseConnection,
     setupDatabase,
+    applyBaseline,
     generateSessionSecret,
     generateMfaEncryptionKey,
     generateSettingsSecretKey,

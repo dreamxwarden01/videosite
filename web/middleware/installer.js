@@ -6,6 +6,8 @@ const { verifyInstallToken } = require('../lib/installToken');
 // resolved once at boot and flipped in-process when the installer finishes. No
 // per-request DB hit.
 let installed = null;
+let nativePq = false;
+function isNativePq() { return nativePq; }
 
 // Thrown when the app is clearly configured but the database cannot be reached,
 // so the caller can fail loudly instead of mistaking an outage for a fresh box.
@@ -17,19 +19,22 @@ class InstallStateUnknownError extends Error {
     }
 }
 
-async function checkInstallStatus() {
+async function checkInstallStatus(bootstrap) {
     // No DB configured at all — genuinely a fresh box, not a failure.
     if (!process.env.DB_HOST || !process.env.DB_NAME) {
         return false;
     }
 
+    let settings;
     try {
         const { getPool } = require('../config/database');
         const pool = getPool();
         const [rows] = await pool.execute(
-            "SELECT setting_value FROM site_settings WHERE setting_key = 'installed'"
+            `SELECT setting_key, setting_value FROM site_settings
+             WHERE setting_key IN ('installed','pq_install_binding','pq_install_identity',
+                'site_protocol','site_hostname','sso_issuer','sso_client_id')`
         );
-        return rows.length > 0 && rows[0].setting_value === 'true';
+        settings = Object.fromEntries(rows.map(row => [row.setting_key, row.setting_value]));
     } catch (err) {
         // DB_HOST and DB_NAME ARE set, so this box was configured — the query
         // failing means the database is down, not that we need an installer.
@@ -41,11 +46,18 @@ async function checkInstallStatus() {
         // for the life of the process.
         throw new InstallStateUnknownError(err);
     }
+    if (Object.hasOwn(settings, 'pq_install_binding') || Object.hasOwn(settings, 'pq_install_identity')) {
+        if (!bootstrap?.required || process.env.PQC_REQUIRED !== '1' || settings.installed !== 'true' ||
+            !/^[a-f0-9]{64}$/.test(settings.pq_install_binding || '')) throw Error('pq_install_profile_required');
+        await bootstrap.verifyInstalledIdentity(settings);
+        nativePq = true;
+    }
+    return settings.installed === 'true';
 }
 
 // Resolve the latch once, at boot, before the server listens.
-async function resolveInstallState() {
-    installed = await checkInstallStatus();
+async function resolveInstallState(bootstrap) {
+    installed = await checkInstallStatus(bootstrap);
     return installed;
 }
 
@@ -146,6 +158,7 @@ function markInstalled() {
 
 function resetInstallCache() {
     installed = null;
+    nativePq = false;
 }
 
 module.exports = {
@@ -155,4 +168,5 @@ module.exports = {
     resetInstallCache,
     resolveInstallState,
     isInstalled,
+    isNativePq,
 };

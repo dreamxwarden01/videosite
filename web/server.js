@@ -330,7 +330,7 @@ async function initialize() {
     const { ensureInstallToken, clearInstallToken, TOKEN_FILE } = require('./lib/installToken');
     let alreadyInstalled;
     try {
-        alreadyInstalled = await resolveInstallState();
+        alreadyInstalled = await resolveInstallState(pqBootstrap);
     } catch (err) {
         if (shuttingDown) throw err;
         if (!(err instanceof InstallStateUnknownError)) throw err;

@@ -36,7 +36,7 @@ export async function runOperatorMain(service, factory) {
     try {
         if (process.argv.length !== 2)
             throw Error('operator_arguments_invalid');
-        const request = parseOperatorRequest(await readOperatorInput(), service), application = await factory();
+        const request = parseOperatorRequest(await readOperatorInput(), service), application = await factory(request);
         const result = await executeOperator(request, application), output = { version: 1, ok: true, operationId: request.operationId, service, command: request.command, result };
         process.stdout.write(canonicalJson(output, { maxBytes: OPERATOR_MAX_OUTPUT_BYTES }) + '\n');
     }

@@ -10,9 +10,9 @@ password reset) lives in the SSO; videosite keeps its own **roles, permissions, 
 
 - Sign-in is the OIDC authorization-code flow to DreamSSO — videosite holds no passwords. A user's
   global identity is the SSO-minted `sub` (UUIDv7), which videosite uses as its own `user_id`.
-- videosite self-mints an Ed25519 **client key** and serves the public half at
-  `/.well-known/jwks.json`; the SSO fetches it (no key handoff). Roles are re-checked here on every
-  request — the SSO federates *who you are*, not *what you can do* in the app.
+- A [PQ first run](#pq-first-run) uses a pinned ML-DSA-87 directory and ML-DSA-65
+  signing keys. The legacy web wizard publishes an Ed25519 client key at
+  `/.well-known/jwks.json`. VideoSite checks permissions on each request.
 - Step-up for sensitive admin actions is delegated to the SSO (redirect takeover).
   Each challenge is bound to the initiating local session, user and original SSO
   session. Logging out or replacing that local session requires a new challenge.
@@ -34,8 +34,8 @@ preserve synchronization metadata with database backups.
 the database migration and route policies. The effective value is returned as
 `backchannel_protocol` by the existing authenticated `/api/sso/config` endpoint.
 The receiver accepts only that version; a v2 transport or verification failure
-never falls back to v1. This stage still uses Ed25519 and does not establish a
-post-quantum trust floor or rotate existing keys.
+never falls back to v1. Protocol selection alone leaves signing policy unchanged.
+A PQ deployment also needs its pinned directory and persisted trust floors.
 
 Before changing `1` to `2`, drain the old SSO outbox and in-flight deliveries for
 this client, resolve or explicitly reconcile old dead letters, and stop every
@@ -173,10 +173,79 @@ build time and its transformed asset bytes included in the vendor URL.
 
 ## First run
 
-Boots unconfigured behind a token-locked `/install` wizard: infrastructure → site → SSO config →
-mTLS (optional) → the **connect** hard-gate that registers videosite at the SSO and publishes its
-role catalogue. No account is created at install — the operator who holds the SSO's root org role
-signs in and lands as videosite's superadmin.
+Choose the installation path that matches the SSO deployment. The legacy
+token-locked `/install` wizard uses Ed25519. It asks for infrastructure, site
+and SSO settings, optional mTLS, then registration and a role catalog check.
+A newly provisioned PQ peer uses the operator flow below. In either case,
+the operator with the SSO root organization role signs in as superadmin.
+
+### PQ first run
+
+Use the Linux Web image for a **new**, dedicated empty MariaDB database,
+a separate Redis namespace, an accessible R2 bucket, and a new private
+directory. Keep the ordinary web server stopped throughout enrollment. Run
+the commands in the image working directory as the application user. Supply
+deployment settings through the process environment for every command. The
+installer neither writes an environment file nor generates or replaces an
+Ed25519 key.
+
+1. Set the DB, Redis, R2 and three independent application secrets described
+   in `.env.example`. Use the HTTPS origin for `R2_ENDPOINT`. Set
+   `VIDEOSITE_PQ_INSTALL=1`, `PQC_REQUIRED=1`, `SSO_BACKCHANNEL_PROTOCOL=2`,
+   `OIDC_CLIENT_ID`, `SSO_ISSUER` (exact HTTPS origin) and `OIDC_REDIRECT_URI`
+   (site origin followed by `/auth/callback`). Optionally supply
+   `VIDEOSITE_SITE_NAME` and `SSO_ACCOUNT_PORTAL_URL`. Leave `SSO_INTERNAL`
+   unset or equal to the issuer. Choose a lowercase DreamSSO client ID
+   with alphanumeric ends. Use letters, digits, hyphens or underscores and
+   a maximum length of 64. The RP requires a DNS hostname on HTTPS port 443.
+2. Supply the time, private-state, trust and admission mounts described in
+   [Required PQ runtime profile](#required-pq-runtime-profile). Keep the
+   root-owned admission phase at `attest` and use its operation UUID for
+   `PQC_MIGRATION_OPERATION`. Use the existing `node lib/pqOperator.js`
+   operator with service `videosite` and that operation. Submit canonical
+   JSON on stdin. Use `provision-prepare` with `initial.pqOnly` set to true,
+   a new store UUID, the client ID as issuer, site origin, and just the SSO
+   as peer. Independently confirm both public directory fingerprints, install
+   the verified pins and complete `provision-publish`. Use the agreed
+   bootstrap assurance. Keep the same operation, identity and pins throughout.
+3. Run `node scripts/pq-install.js prepare`. It probes Redis and R2, applies
+   the baseline and strict migrations, saves a pending identity binding,
+   and prints a P-384 public CSR. A retry with the same binding returns the
+   pending CSR. An unrelated database or an incomplete schema without a
+   matching binding stops setup. Inspect the failed initialization before
+   retrying on a separate empty schema.
+4. Have the intended mTLS CA sign the CSR. Feed the public certificate or
+   chain on stdin to `node scripts/pq-install.js certificate`. The pending
+   private key stays encrypted on the server.
+5. Start `node scripts/pq-install.js directory` on the configured Web port.
+   Only local health and approved PQ directory routes are served. Use the
+   SSO enrollment operation and the VideoSite operator to activate both
+   directions, including staged and active readiness and canary verification.
+   Keep the directory process available during these exchanges. Register
+   the PQ client on DreamSSO with the same client ID, site origin,
+   `/auth/callback` and `/backchannel/events`. The SSO must be accepting
+   v2 catalog events before the next step.
+6. Run `node scripts/pq-install.js finish` in the same container while the
+   VideoSite admission remains at `attest`. It requires both policy floors
+   at `pq_only`, active signing and a verified v2 completion receipt for
+   the current role catalog. A failed or unsigned response leaves the
+   installation pending. Correct the problem and retry. After confirmed
+   success, stop the directory process, complete the normal operator release
+   and start `node server.js`. Remove only the temporary
+   `VIDEOSITE_PQ_INSTALL` switch. Keep the required profile, pins, admission,
+   key state and deployment environment.
+
+On each subsequent boot a native installation checks its immutable client ID,
+site origin, issuer, store ID and both directory anchors against the sealed
+database record, then checks both local policy floors and signing readiness.
+No peer request is needed. Display name changes, new operation IDs and routine
+signing key rotations do not change the binding. Native instances advertise
+`/pq-directory/v1/jwks` and return 404 for the legacy key URL. Migrated
+instances retain their compatibility endpoint.
+
+The fresh install regression runs in `npm run test:sso-roles:db` using an
+isolated database and generated test certificates. The browser wizard stays
+closed throughout the required PQ profile.
 
 ## Deploy
 

@@ -51,7 +51,7 @@ Go Worker(s) --- FFmpeg
 
 Redis sits between the server and DB to absorb hot reads and high-frequency writes. Permissions, settings, and video / course / user / enrollment metadata are read-cached with explicit invalidation. Session membership and authentication fields are checked against SQL on every authenticated request; Redis retains recent activity updates. Watch progress (`/api/watch-progress`) and worker transcoding heartbeats land in Redis only and a background flusher drains them to DB every 15 minutes — eliminating per-tick DB writes during active playback and transcoding. An anti-cheat rate limiter on `/api/watch-progress` rejects claimed watch time exceeding wall-clock elapsed.
 
-**Authentication.** The Express layer is the OIDC relying party (`web/lib/oidc.js`). videosite self-mints an Ed25519 **client key** and serves the public half at `/.well-known/jwks.json`; the SSO fetches it (no key handoff). The SSO federates *who you are*; *what you can do* is videosite's own role/permission engine, re-evaluated on every request. Sensitive admin actions require a fresh step-up window, which redirects to the SSO and back. Sensitive `site_settings` rows — the HMAC playback secret and the Cloudflare Access service-token secret — are encrypted at rest with `SETTINGS_SECRET_ENCRYPTION_KEY` (AES-256-GCM, `enc:v1:iv:tag:ct`).
+**Authentication.** The Express layer is the OIDC relying party (`web/lib/oidc.js`). A new [PQ installation](web/README.md#pq-first-run) uses a pinned ML-DSA directory and signed v2 events. Legacy installations can still use the Ed25519 client JWKS. The SSO federates *who you are*; *what you can do* is videosite's own role/permission engine, re-evaluated on every request. Sensitive admin actions require a fresh step-up window, which redirects to the SSO and back. Sensitive `site_settings` rows — the HMAC playback secret and the Cloudflare Access service-token secret — are encrypted at rest with `SETTINGS_SECRET_ENCRYPTION_KEY` (AES-256-GCM, `enc:v1:iv:tag:ct`).
 
 ## Tech Stack
 
@@ -127,7 +127,7 @@ cd web/client
 npx vite                # dev server on :5173, proxies API to :3000
 ```
 
-**First run.** videosite boots unconfigured behind a token-locked `/install` wizard: infrastructure → site → SSO connection (issuer, client id, portal URL) → optional mTLS → the **connect** hard-gate that registers videosite at the SSO and publishes its role catalogue. No account is created at install — whoever holds the SSO's root org role signs in and lands as videosite's superadmin (the SSO's `roles.sync` re-points the top org role at videosite's top role).
+**First run.** Follow the [PQ operator installation](web/README.md#pq-first-run) for an SSO with PQ-only policy. The legacy path uses a token-locked `/install` wizard with infrastructure → site → SSO connection (issuer, client id, portal URL) → optional mTLS → the **connect** hard-gate that registers videosite at the SSO and publishes its role catalogue. No account is created at install — whoever holds the SSO's root org role signs in and lands as videosite's superadmin (the SSO's `roles.sync` re-points the top org role at videosite's top role).
 
 **Role synchronization.** Migration `050_sso_role_consistency` adds the SQL pending
 event queue, catalog lineage, per-subject authority watermarks, and a session
@@ -192,7 +192,7 @@ Edit `capabilities.json` to enable/disable encoders or adjust per-encoder concur
 
 ## Environment Variables
 
-Copy `web/.env.example` to `web/.env` and fill in. OIDC/SSO connection details (issuer, client id, portal URL) are **not** environment variables — they're set through the `/install` wizard and stored in `site_settings`; the OIDC client key is a file (`OIDC_CLIENT_KEY_FILE`).
+Use the [PQ deployment settings](web/README.md#pq-first-run) for new operator installations. The legacy wizard stores OIDC connection details in `site_settings` and initializes `OIDC_CLIENT_KEY_FILE`.
 
 | Variable | Description |
 |----------|-------------|

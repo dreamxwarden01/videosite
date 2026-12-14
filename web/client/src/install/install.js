@@ -579,14 +579,14 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 2 13 10"/><path d="m17 6 4 4"/><circle cx="7.5" cy="15.5" r="5.5"/></svg>
           Generate key &amp; signing request
         </button>
-        <div class="note">Generates an ECDSA P-256 key on this server and a PKCS#10 signing request. <b>The private key never leaves this machine</b> — you only ever hand out the request.</div>
+        <div class="note">Generates an ECDSA P-384 key on this server and a PKCS#10 signing request. <b>The private key never leaves this machine</b> — you only ever hand out the request.</div>
       </div>
 
       <div id="m-pending" class="hidden">
         <div class="grp-f">
           <div class="lrow"><label class="fl">Certificate signing request</label><button type="button" class="linkbtn" data-copy-el="csr">Copy</button></div>
           <textarea readonly id="csr"></textarea>
-          <p class="hint">ECDSA P-256. Take this to your CA — in Cloudflare that's <b>SSL/TLS &rarr; Client Certificates &rarr; Create &rarr; "Use my private key and CSR"</b>.</p>
+          <p class="hint">ECDSA P-384. Take this to your CA — in Cloudflare that's <b>SSL/TLS &rarr; Client Certificates &rarr; Create &rarr; "Use my private key and CSR"</b>.</p>
         </div>
         <div class="grp-f" id="cert-grp">
           <label class="fl" for="cert">Signed certificate</label>
