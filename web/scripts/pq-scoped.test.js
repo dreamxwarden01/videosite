@@ -35,7 +35,11 @@ test('the held installer serves a single public root, business keys and both cha
         issuer:client, hasPeer:id=>id===issuer, close:async()=>{},
         publicRootJwks:()=>rootJwks(local), publicJwks:async()=>({keys:[video.operationalPublic]}),
         answerChallenge:request=>reply(full,request),
-        answerScopedChallenge:async token=>reply(viewFor(full,issuer),await verifier.verify(token,remote,client,()=>clock.read())),
+        answerScopedChallenge:async (token,admit)=>{
+            const request=await verifier.verify(token,remote,client,()=>clock.read());
+            admit(request.requester);
+            return reply(viewFor(full,issuer),request);
+        },
     };
     const env={VIDEOSITE_PQ_INSTALL:'1',PQC_REQUIRED:'1',PQC_MIGRATION_OPERATION:randomUUID(),SSO_BACKCHANNEL_PROTOCOL:'2',
         SSO_ISSUER:issuer, OIDC_CLIENT_ID:client, OIDC_REDIRECT_URI:'https://video.example.invalid/auth/callback',

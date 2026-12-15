@@ -83,9 +83,10 @@ export class ScopedLinks {
         requirePqc(transport, 'directory_transport_unavailable');
         return transport;
     }
-    async answer(token) {
+    async answer(token, admit) {
         const id = candidateIssuer(token), { config, clock, publisher } = this.#options;
         const request = await this.#verifier.verify(token, validateAnchor(this.pin(id).anchor), config.issuer, () => clock.read());
+        admit?.(request.requester);
         const state = await publisher.readPublic();
         requirePqc(this.managed?.has(id) || state.peers[id]?.policy === 'pq_only', 'directory_scope_mismatch');
         const result = await publisher.answerScoped(request);

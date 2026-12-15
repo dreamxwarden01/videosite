@@ -201,11 +201,11 @@ export class PqRuntime {
     }
     publicRootJwks() { this.open(); return rootJwks(this.#ports.config.ownAnchor); }
     isManagedPeer(issuer) { return this.#ports.links?.managed?.has(issuer) ?? false; }
-    async answerScopedChallenge(token) {
+    async answerScopedChallenge(token, admit) {
         this.open();
         const id = candidateIssuer(token), links = this.#ports.links;
         requirePqc(links && this.hasPeer(id), 'runtime_peer_unknown');
-        const result = await links.answer(token);
+        const result = await links.answer(token, admit);
         if (!links.has(id))
             this.#nextProbe.delete(id);
         this.open();
@@ -681,7 +681,7 @@ export class PqRuntime {
             throw error;
         }
     }
-    async answerReadiness(token) {
+    async answerReadiness(token, admit) {
         this.open();
         requirePqc(typeof token === 'string' && Buffer.byteLength(token) <= MAX_READINESS_TOKEN_BYTES, 'readiness_token_invalid');
         let issuer;
@@ -719,6 +719,7 @@ export class PqRuntime {
             request = await verifyReadinessRequest(token, { directory, floors: this.#ports.floors, clock: this.#ports.clock,
                 expectedIssuer: issuer, expectedAudience: this.issuer, expectedRequester: directory.serving });
         }
+        admit?.(request.issuer);
         const { snapshot, floor, selected } = await this.#readinessInputs(issuer);
         const entry = snapshot.keys.find(key => key.publicKey.kid === selected.kid);
         requirePqc(entry, 'readiness_key_missing');
