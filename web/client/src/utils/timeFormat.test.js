@@ -27,11 +27,28 @@ test('midnight, noon and single digits always use a padded 12-hour clock', t => 
   for (const value of [null, undefined, '', 'invalid']) assert.equal(exactTime(value), '');
 });
 
-test('a missing localized zone name falls back to the local offset', t => {
+test('a supported fractional-offset zone keeps its local date and GMT label', t => {
+  localTimeZone(t, 'Asia/Kathmandu');
+  assert.equal(exactTime('2026-01-02T20:20:30Z'), '2026-01-03 02:05:30 AM GMT+5:45');
+});
+
+test('when Intl fails both the date and time fall back to UTC', t => {
   localTimeZone(t, 'Asia/Kathmandu');
   t.mock.method(Intl, 'DateTimeFormat', function unavailable() { throw new Error('no Intl'); });
-  assert.equal(exactTime('2026-01-02T20:20:30Z'), '2026-01-03 02:05:30 AM GMT+05:45');
+  assert.equal(exactTime('2026-01-02T20:20:30Z'), '2026-01-02 08:20:30 PM UTC');
 });
+
+for (const timeZone of [undefined, '', 'Etc/Unknown', 'Invalid/Unsupported']) {
+  test(`browser zone ${JSON.stringify(timeZone)} falls back to the UTC calendar day`, t => {
+    localTimeZone(t, 'America/Los_Angeles');
+    const native = Intl.DateTimeFormat;
+    t.mock.method(Intl, 'DateTimeFormat', function withBrowserZone(locales, options) {
+      if (options?.timeZone === undefined) return { resolvedOptions: () => ({ timeZone }) };
+      return new native(locales, options);
+    });
+    assert.equal(exactTime('2026-01-01T00:01:02Z'), '2026-01-01 12:01:02 AM UTC');
+  });
+}
 
 test('duration, playback position and relative time retain their existing formats', t => {
   t.mock.method(Date, 'now', () => Date.parse('2026-01-02T00:01:00Z'));

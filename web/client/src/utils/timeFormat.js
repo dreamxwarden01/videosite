@@ -41,28 +41,38 @@ export function relTime(iso) {
   return `${days} day${days === 1 ? '' : 's'} ago`;
 }
 
-const two = (n) => String(n).padStart(2, '0');
-
-function localZone(d) {
+// Resolve the viewer's zone before formatting. If it is unavailable, use
+// UTC for the calendar date and the clock together, including across midnight.
+let cachedTimestamp;
+function timestampText(date) {
   try {
-    const parts = new Intl.DateTimeFormat('en-US', { timeZoneName: 'short' }).formatToParts(d);
-    const zone = parts.find(p => p.type === 'timeZoneName')?.value;
-    if (zone) return zone;
+    const zone = new Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (zone && zone !== 'Etc/Unknown') {
+      if (cachedTimestamp?.zone !== zone) {
+        const formatter = new Intl.DateTimeFormat('en-US', {
+          timeZone: zone, timeZoneName: 'short', hourCycle: 'h12',
+          year: 'numeric', month: '2-digit', day: '2-digit',
+          hour: '2-digit', minute: '2-digit', second: '2-digit',
+        });
+        cachedTimestamp = { zone, formatter };
+      }
+      const parts = cachedTimestamp.formatter.formatToParts(date);
+      const p = Object.fromEntries(parts.map(({ type, value }) => [type, value]));
+      if (p.year && p.month && p.day && p.hour && p.minute && p.second && p.dayPeriod && p.timeZoneName) {
+        return `${p.year.padStart(4, '0')}-${p.month}-${p.day} ${p.hour}:${p.minute}:${p.second} ${p.dayPeriod} ${p.timeZoneName}`;
+      }
+    }
   } catch {
-    // Some runtimes lack localized zone names. Preserve the offset at this instant.
+    // Unknown zones and incomplete Intl implementations can throw.
   }
-  const offset = -d.getTimezoneOffset();
-  const minutes = Math.abs(offset);
-  return offset === 0 ? 'UTC' : `GMT${offset < 0 ? '-' : '+'}${two(Math.floor(minutes / 60))}:${two(minutes % 60)}`;
+  const hour = date.getUTCHours();
+  const iso = date.toISOString();
+  const clockHour = String(hour % 12 || 12).padStart(2, '0');
+  return `${iso.slice(0, 10)} ${clockHour}${iso.slice(13, 19)} ${hour < 12 ? 'AM' : 'PM'} UTC`;
 }
 
-// Exact local timestamp such as "2026-07-11 10:37:06 PM PDT".
 export function exactTime(iso) {
   if (iso == null || iso === '') return '';
-  const d = new Date(iso);
-  if (!Number.isFinite(d.getTime())) return '';
-  const date = `${String(d.getFullYear()).padStart(4, '0')}-${two(d.getMonth() + 1)}-${two(d.getDate())}`;
-  const hour = d.getHours();
-  const time = `${two(hour % 12 || 12)}:${two(d.getMinutes())}:${two(d.getSeconds())}`;
-  return `${date} ${time} ${hour < 12 ? 'AM' : 'PM'} ${localZone(d)}`;
+  const date = new Date(iso);
+  return Number.isFinite(date.getTime()) ? timestampText(date) : '';
 }
