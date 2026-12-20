@@ -1,4 +1,4 @@
-// Time formatting for playback stats (course modal + edit-user section).
+// Time formatting for playback stats and site administration.
 // The server stores UTC; the browser converts to the viewer's local zone.
 
 // Accumulated watch time. Drops a zero smaller unit and never zero-pads it:
@@ -41,22 +41,28 @@ export function relTime(iso) {
   return `${days} day${days === 1 ? '' : 's'} ago`;
 }
 
-// Exact local timestamp for the tooltip: "2026/07/11 10:37:06 PM PDT".
-// timeZoneName 'short' yields the abbreviation, or "GMT+8" when none exists.
+const two = (n) => String(n).padStart(2, '0');
+
+function localZone(d) {
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', { timeZoneName: 'short' }).formatToParts(d);
+    const zone = parts.find(p => p.type === 'timeZoneName')?.value;
+    if (zone) return zone;
+  } catch {
+    // Some runtimes lack localized zone names. Preserve the offset at this instant.
+  }
+  const offset = -d.getTimezoneOffset();
+  const minutes = Math.abs(offset);
+  return offset === 0 ? 'UTC' : `GMT${offset < 0 ? '-' : '+'}${two(Math.floor(minutes / 60))}:${two(minutes % 60)}`;
+}
+
+// Exact local timestamp such as "2026-07-11 10:37:06 PM PDT".
 export function exactTime(iso) {
-  if (!iso) return '';
+  if (iso == null || iso === '') return '';
   const d = new Date(iso);
   if (!Number.isFinite(d.getTime())) return '';
-  try {
-    const parts = new Intl.DateTimeFormat('en-US', {
-      year: 'numeric', month: '2-digit', day: '2-digit',
-      hour: '2-digit', minute: '2-digit', second: '2-digit',
-      hour12: true, timeZoneName: 'short',
-    }).formatToParts(d);
-    const o = {};
-    for (const p of parts) o[p.type] = p.value;
-    return `${o.year}/${o.month}/${o.day} ${o.hour}:${o.minute}:${o.second} ${o.dayPeriod} ${o.timeZoneName}`;
-  } catch {
-    return d.toString();
-  }
+  const date = `${String(d.getFullYear()).padStart(4, '0')}-${two(d.getMonth() + 1)}-${two(d.getDate())}`;
+  const hour = d.getHours();
+  const time = `${two(hour % 12 || 12)}:${two(d.getMinutes())}:${two(d.getSeconds())}`;
+  return `${date} ${time} ${hour < 12 ? 'AM' : 'PM'} ${localZone(d)}`;
 }

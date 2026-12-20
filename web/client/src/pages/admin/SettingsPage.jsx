@@ -12,6 +12,7 @@ import ProfileEditModal from '../../components/ProfileEditModal';
 import VsSaveBar from '../../components/VsSaveBar';
 import MfaSettingsSections from './MfaSettingsSections';
 import { stripToHost, isValidHost } from '../../utils/hostname';
+import { exactTime } from '../../utils/timeFormat';
 
 const CloseIcon = () => (
   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M18 6 6 18" /><path d="m6 6 12 12" /></svg>
@@ -761,7 +762,7 @@ export default function SettingsPage() {
               <span style={{ flex: '1.2', minWidth: 0, fontFamily: 'var(--font-mono, ui-monospace, monospace)', fontSize: 12, color: '#6b7280', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{wk.key_id}</span>
               <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{wk.label || '—'}</span>
               <span style={{ flex: '0 0 84px' }}>{wkStatus(status)}</span>
-              <span style={{ flex: 1, color: '#6b7280' }}>{wk.last_used_at ? new Date(wk.last_used_at).toLocaleString() : 'Never'}</span>
+              <span style={{ flex: 1, color: '#6b7280' }}>{exactTime(wk.last_used_at) || 'Never'}</span>
               <span style={{ flex: '0 0 200px', display: 'flex', gap: 6, justifyContent: 'flex-end', flexWrap: 'wrap' }}>
                 {status === 'active' && <button className="vs-btn vs-btn-sm" onClick={() => guardAction(() => handlePauseWorkerKey(wk.key_id))}>Pause</button>}
                 {status === 'paused' && <button className="vs-btn vs-btn-sm" onClick={() => guardAction(() => handleResumeWorkerKey(wk.key_id))}>Resume</button>}

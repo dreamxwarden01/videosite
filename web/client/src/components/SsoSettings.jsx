@@ -5,6 +5,7 @@ import useStepupGuard from '../hooks/useStepupGuard';
 import StepUpBlock from './StepUpBlock';
 import { loadDraft, clearDraft } from '../stepupDraft';
 import { stripToHost, isValidHost, splitHostUrl, joinHostUrl } from '../utils/hostname';
+import { exactTime } from '../utils/timeFormat';
 
 const CloseIcon = () => (
   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M18 6 6 18" /><path d="m6 6 12 12" /></svg>
@@ -27,12 +28,7 @@ const DERIVED_FIELDS = [
 // pasted), so the callback restores the SAME CSR instead of regenerating a key.
 const MTLS_DRAFT = 'sso:mtls';
 
-// Server sends ISO UTC; render in the viewer's zone like "Sep 7, 2026 at
-// 1:41:47 AM PDT" — Intl falls back to GMT+N where the zone has no short name.
-const fmtTs = (s) => {
-  try { return new Date(s).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'long' }); }
-  catch { return s; }
-};
+const fmtTs = (s) => exactTime(s) || '—';
 const validKeyStatus = value => typeof value?.kid === 'string' && ['active', 'pending'].includes(value.state);
 const CERT_ERR = {
   expired: 'This certificate is already expired. Submit a current certificate.',

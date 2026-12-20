@@ -12,7 +12,7 @@ import VsSaveBar from '../../components/VsSaveBar';
 import { permissionLabel, permissionGroups, prereqReason } from '../../utils/permissionLabels';
 import { prereqViolations, lockedPrereqs } from '../../utils/permissionPrereqs';
 import PermSelector from '../../components/PermSelector';
-import { fmtWatch, fmtClock } from '../../utils/timeFormat';
+import { exactTime, fmtWatch, fmtClock } from '../../utils/timeFormat';
 import TimeAgo from '../../components/TimeAgo';
 import UserAccessStatus from '../../components/UserAccessStatus';
 
@@ -340,7 +340,7 @@ export default function UserEditPage() {
                   <RoField label="Email">{targetUser.email || '—'}</RoField>
                   <RoField label="Role">{targetUser.role_name || 'No role'}</RoField>
                   <RoField label="Access"><UserAccessStatus status={targetUser.access_status} /></RoField>
-                  <RoField label="Created">{targetUser.created_at ? new Date(targetUser.created_at).toLocaleString() : '—'}</RoField>
+                  <RoField label="Created">{exactTime(targetUser.created_at) || '—'}</RoField>
 
                   <p className="vs-pane-sub" style={{ marginTop: '18px', marginBottom: 0 }}>
                     Identity (name, email, password, MFA), role and access are managed at the SSO.
