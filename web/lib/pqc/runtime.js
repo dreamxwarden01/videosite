@@ -640,8 +640,13 @@ export class PqRuntime {
     async sessionPolicy(issuer) {
         const initial = await this.pair(issuer, this.issuer);
         const accepted = algorithms(initial.mode), revoked = Object.freeze([...initial.floor.revokedKids]);
+        const { lease, snapshot } = initial.value;
+        const sample = this.#ports.clock.read();
+        requireFreshDirectory(lease, sample);
         return Object.freeze({ issuer, algorithms: accepted, revokedKids: revoked,
-            metadata: Object.freeze({ revision: initial.value.snapshot.revision, policy: initial.mode }),
+            metadata: Object.freeze({ revision: snapshot.revision, policy: initial.mode,
+                directoryAgeMs: sample.monotonicMs - lease.sentAtMonotonicMs,
+                leaseRemainingMs: lease.expiresAtMonotonicMs - sample.monotonicMs }),
             assertCurrent: async () => {
                 const now = await this.pair(issuer, this.issuer);
                 requirePqc(JSON.stringify(algorithms(now.mode)) === JSON.stringify(accepted)

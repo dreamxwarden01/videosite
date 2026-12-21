@@ -348,7 +348,11 @@ export async function compareAndSwapStateFile(file, expected, bytes) {
     return new Promise((resolve, reject) => {
         let child;
         try {
-            child = spawn('/usr/bin/flock', ['--exclusive', '--wait', '5', '--no-fork', lock, process.execPath, ...loader, worker, file], { shell: false, stdio: ['pipe', 'pipe', 'pipe'] });
+            // flock, Node and the optional source loader all use absolute paths.
+            // Node forwards coverage from the parent unless explicitly overridden.
+            const env = Object.create(null);
+            env.NODE_V8_COVERAGE = undefined;
+            child = spawn('/usr/bin/flock', ['--exclusive', '--wait', '5', '--no-fork', lock, process.execPath, ...loader, worker, file], { env, shell: false, stdio: ['pipe', 'pipe', 'pipe'] });
         }
         catch {
             input.fill(0);

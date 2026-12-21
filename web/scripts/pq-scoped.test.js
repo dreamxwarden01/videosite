@@ -19,6 +19,32 @@ const issuer = 'https://sso.example.invalid', client = 'test-video';
 const challenge = '/pq-directory/v1/challenge';
 const post = (body, type) => ({method:'POST', headers:{'Content-Type': type}, body});
 
+test('session policy reports the original directory lease through cache hits and failed refresh', async t => {
+  const { runtimePair } = await import('./fixtures/pqc/runtime-fixtures.js');
+  const f = await runtimePair(); t.after(f.close);
+  const read = () => f.b.runtime.sessionPolicy(f.a.issuer);
+  const first = await read();
+  assert.equal(first.metadata.directoryAgeMs, 0);
+  assert.equal(first.metadata.leaseRemainingMs, 600_000);
+  assert.ok(Object.isFrozen(first.metadata));
+  f.clock.advance(15_000);
+  const cached = await read();
+  assert.equal(f.b.transports, 1);
+  assert.equal(cached.metadata.directoryAgeMs, 15_000);
+  assert.equal(cached.metadata.leaseRemainingMs, 585_000);
+
+  f.b.transportOverride = async () => { throw Error('Synthetic offline issuer'); };
+  f.clock.advance(575_000);
+  const fallback = await read();
+  assert.equal(f.b.transports, 2);
+  assert.equal(fallback.metadata.revision, first.metadata.revision);
+  assert.equal(fallback.metadata.directoryAgeMs, 590_000);
+  assert.equal(fallback.metadata.leaseRemainingMs, 10_000);
+  f.clock.advance(10_000);
+  await assert.rejects(read());
+  await assert.rejects(fallback.assertCurrent());
+});
+
 test('the held installer serves a single public root, business keys and both challenge formats without serving business', async t => {
     const { material, FixtureClock } = await import('./fixtures/pqc/fixtures.js');
     const sso = await material(), video = await material(), clock = new FixtureClock();

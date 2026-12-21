@@ -327,6 +327,8 @@ Both modes require the signed protocol for business traffic.
 Allow both challenge formats through the edge. Preserve the content type
 and request body. A browser challenge or redirect cannot complete
 a directory exchange. The v2 wire format retains the protected POST paths.
+Legacy JSON replies share an anonymous allowance within the v1 total.
+They consume neither a verified peer's allowance nor the v2 budget.
 Each authorized peer receives its own policy. Once a verified per-client
 directory has been accepted, that relationship cannot fall back to the
 old protocol. Keep both the directory state and the trust files across

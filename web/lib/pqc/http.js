@@ -82,27 +82,32 @@ function send(response, status, type, body) {
     response.setHeader('x-content-type-options', 'nosniff');
     response.end(body);
 }
+// One anonymous bucket for all unsigned v1 replies. No issuer can name it.
+const unsignedJson = Symbol('unsigned v1 challenge');
 // Separate the two public resources, anonymous verification work, and
 // accepted machine requests. Bucket count is bounded by the window budget.
 function minuteBudget(now, maximum, perPeer = maximum) {
     let window = now(), total = 0;
-    const peers = new Map();
-    return (peer) => {
+    const buckets = new Map();
+    // Keep the v1 total unchanged and reserve at least half for signed readiness
+    // when possible. A one-reply window can only serve the first arrival.
+    const jsonLimit = Math.min(perPeer, Math.max(1, Math.floor(maximum / 2)));
+    return (bucket) => {
         const instant = now();
         if (!Number.isFinite(instant))
             throw new HttpFault(503, 'trust_unavailable');
         if (instant < window || instant - window >= 60_000) {
             window = instant;
             total = 0;
-            peers.clear();
+            buckets.clear();
         }
         if (total >= maximum)
             throw new HttpFault(429, 'rate_limited');
-        if (peer !== undefined) {
-            const count = peers.get(peer) ?? 0;
-            if (count >= perPeer)
+        if (bucket !== undefined) {
+            const count = buckets.get(bucket) ?? 0;
+            if (count >= (bucket === unsignedJson ? jsonLimit : perPeer))
                 throw new HttpFault(429, 'rate_limited');
-            peers.set(peer, count + 1);
+            buckets.set(bucket, count + 1);
         }
         total++;
     };
@@ -201,7 +206,7 @@ export function createDirectoryHttpHandler(options) {
                 if (value.issuer !== runtime.issuer || value.requester === runtime.issuer || runtime.isManagedPeer?.(value.requester)
                     || !runtime.hasPeer(value.requester))
                     throw new HttpFault(400, 'request_invalid');
-                legacy(value.requester);
+                legacy(unsignedJson);
                 output = await runtime.answerChallenge(value);
             }
             else if (route === DIRECTORY_CHALLENGE_PATH) {
