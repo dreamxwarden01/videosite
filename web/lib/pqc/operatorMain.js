@@ -5,12 +5,19 @@ export async function readOperatorInput(input = process.stdin) {
         let bytes = 0;
         const parts = [];
         const cleanup = () => { clearTimeout(timer); input.off('data', data); input.off('end', end); input.off('error', error); };
-        const error = () => { cleanup(); for (const part of parts)
-            part.fill(0); reject(Error('operator_input_unavailable')); };
+        const error = () => {
+            cleanup();
+            for (const part of parts)
+                part.fill(0);
+            // Removing listeners alone leaves a flowing stdin pipe keeping the CLI alive.
+            input.pause();
+            if (input === process.stdin)
+                process.stdin.destroy();
+            reject(Error('operator_input_unavailable'));
+        };
         const data = (part) => { const value = Buffer.from(part); bytes += value.length; if (bytes > OPERATOR_MAX_INPUT_BYTES) {
             value.fill(0);
             error();
-            input.pause();
             return;
         } parts.push(value); };
         const end = () => { cleanup(); const joined = Buffer.concat(parts); try {

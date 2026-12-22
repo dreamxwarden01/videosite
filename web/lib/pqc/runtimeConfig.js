@@ -63,9 +63,17 @@ export function loadRuntimeTrustConfig(file) {
             const after = fs.fstatSync(fd), named = fs.lstatSync(file);
             requirePqc(raw.length === stat.size && after.size === stat.size && after.mtimeMs === stat.mtimeMs
                 && after.ctimeMs === stat.ctimeMs && named.dev === stat.dev && named.ino === stat.ino, 'trust_config_changed');
-            const value = validateRuntimeTrustConfig(JSON.parse(new TextDecoder('utf8', { fatal: true }).decode(raw)));
-            // Return detached data with no unexpected inherited members.
-            return JSON.parse(canonicalJson(value));
+            try {
+                const value = validateRuntimeTrustConfig(JSON.parse(new TextDecoder('utf8', { fatal: true }).decode(raw)));
+                // Return detached data with no unexpected inherited members.
+                return JSON.parse(canonicalJson(value));
+            }
+            catch (error) {
+                if (error instanceof PqcValidationError && error.code.startsWith('trust_'))
+                    throw error;
+                // Classify malformed input without printing a JSON fragment or nested key details.
+                throw new PqcValidationError('trust_config_invalid');
+            }
         }
         finally {
             fs.closeSync(fd);

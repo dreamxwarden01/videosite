@@ -151,6 +151,9 @@ export async function signaturePermission(value, store, context, clock) {
     requirePqc(published && retained, 'peer_not_published');
     const mode = strongerMode(published.policy, retained.policy);
     const readiness = context.purpose === 'key-readiness';
+    // Revocation remains definitive when the key has left the published set.
+    const kid = context.kid;
+    requirePqc(context.algorithm !== 'ML-DSA-65' || kid === undefined || !floor.revokedKids.includes(kid), 'operational_key_revoked');
     requirePqc(readiness || value.snapshot.keys.length > 0, 'operational_keys_unavailable');
     requirePqc(readiness === (context.channel === 'readiness'), 'signature_purpose_channel_mismatch');
     requirePqc(context.operation === 'sign' || context.operation === 'verify', 'signature_operation_invalid');
@@ -169,8 +172,8 @@ export async function signaturePermission(value, store, context, clock) {
         return Object.freeze(result);
     }
     requirePqc(context.algorithm === 'ML-DSA-65' && (readiness || mode !== 'legacy'), 'signature_algorithm_denied');
-    const key = value.snapshot.keys.find(candidate => candidate.publicKey.kid === context.kid);
-    requirePqc(key && !floor.revokedKids.includes(key.publicKey.kid), 'operational_key_unavailable');
+    const key = value.snapshot.keys.find(candidate => candidate.publicKey.kid === kid);
+    requirePqc(key, 'operational_key_unavailable');
     requirePqc(key.purposes.includes(context.purpose), 'key_purpose_denied');
     requirePqc(!readiness || key.state !== 'retiring', 'retiring_readiness_denied');
     requirePqc(readiness || key.state !== 'staged', 'staged_key_business_denied');

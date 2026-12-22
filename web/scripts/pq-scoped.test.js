@@ -19,6 +19,36 @@ const issuer = 'https://sso.example.invalid', client = 'test-video';
 const challenge = '/pq-directory/v1/challenge';
 const post = (body, type) => ({method:'POST', headers:{'Content-Type': type}, body});
 
+test('slow directory failure delays the next attempt without extending the original lease', async t => {
+  const { runtimePair } = await import('./fixtures/pqc/runtime-fixtures.js');
+  const f = await runtimePair(); t.after(f.close);
+  const read = () => f.b.runtime.sessionPolicy(f.a.issuer);
+  await read();
+  f.b.transportOverride = async () => { f.clock.advance(10_000); throw new Error('synthetic outage'); };
+  f.clock.advance(120_000);
+  assert.equal((await read()).metadata.leaseRemainingMs, 470_000);
+  assert.equal((await read()).metadata.leaseRemainingMs, 470_000);
+  assert.equal(f.b.transports, 2);
+  f.clock.advance(5_000);
+  await read();
+  assert.equal(f.b.transports, 3);
+});
+
+test('only initial publication accepts an approved pins digest', async () => {
+  const { parseOperatorRequest, safeOperatorError } = await import('../lib/pqc/operatorCli.js');
+  const { canonicalJson } = await import('../lib/pqc/canonical.js');
+  const { instanceIdentifier } = await import('../lib/pqc/servingInstance.js');
+  const service = 'videosite';
+  const request = { version:1, operationId:randomUUID(), service, command:'provision-publish',
+    bootstrapAssurance:'classical-integrity-at-bootstrap', expectedPinsDigest:'b'.repeat(64) };
+  assert.equal(parseOperatorRequest(canonicalJson(request), service).expectedPinsDigest, request.expectedPinsDigest);
+  assert.throws(() => parseOperatorRequest(canonicalJson({...request, expectedPinsDigest:'invalid'}),service));
+  assert.throws(() => parseOperatorRequest(canonicalJson({version:1, operationId:request.operationId, service,
+    command:'local-status', expectedPinsDigest:request.expectedPinsDigest}),service));
+  assert.equal(safeOperatorError({code:'trust_config_unavailable'}),'trust_config_unavailable');
+  assert.match(instanceIdentifier({hostname:'fixture',bootId:randomUUID(),processOneStartTicks:'0'}),/^[a-f0-9]{64}$/);
+});
+
 test('session policy reports the original directory lease through cache hits and failed refresh', async t => {
   const { runtimePair } = await import('./fixtures/pqc/runtime-fixtures.js');
   const f = await runtimePair(); t.after(f.close);

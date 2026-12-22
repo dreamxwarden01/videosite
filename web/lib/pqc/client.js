@@ -1,6 +1,6 @@
 import { canonicalJson } from './canonical.js';
 import { ChallengeBook } from './challenge.js';
-import { requireFreshDirectory } from './clock.js';
+import { RECHALLENGE_COOLDOWN_MS, requireFreshDirectory, validateClockReading } from './clock.js';
 import { requireVerifiedDirectory, verifyDirectoryReply } from './directory.js';
 import { PqcValidationError, requirePqc } from './errors.js';
 import { persistReceiverFloor, signaturePermission, validateTrustFloor } from './policy.js';
@@ -15,24 +15,55 @@ function waitForCooldown(milliseconds, signal) {
     });
 }
 export class DirectoryUnavailable extends Error {
+    retryAfterMs;
     code = 'trust_unavailable';
     reason;
-    constructor(reason = 'directory_unavailable') {
+    constructor(reason = 'directory_unavailable', retryAfterMs) {
         super('Authenticated signing-key information is temporarily unavailable.');
+        this.retryAfterMs = retryAfterMs;
         this.name = 'DirectoryUnavailable';
         this.reason = /^[a-z][a-z0-9_]{0,79}$/.test(reason) ? reason : 'directory_unavailable';
     }
 }
-function unavailable(error) {
+function unavailable(error, fallback = 'directory_transport_or_store_failed') {
     if (error instanceof DirectoryUnavailable)
         return error;
-    return new DirectoryUnavailable(errorCode(error) ?? 'directory_transport_or_store_failed');
+    return new DirectoryUnavailable(errorCode(error) ?? fallback);
 }
 function errorCode(error) {
     if (!error || typeof error !== 'object')
         return undefined;
     const code = error.code;
     return typeof code === 'string' && /^[a-z][a-z0-9_]{0,79}$/.test(code) ? code : undefined;
+}
+// Keep adapter diagnostics local and bounded. Native fetch may only report a
+// failure after headers, while the managed adapter buffers the entire body.
+function transportFailure(error, signal, reading) {
+    if (error instanceof DirectoryUnavailable)
+        return error;
+    const detail = error;
+    const issue = detail?.issue;
+    if (signal.aborted || detail?.name === 'AbortError' || detail?.name === 'TimeoutError' || issue === 'timeout') {
+        const timeout = signal.aborted ? signal.reason?.name === 'TimeoutError' : detail?.name === 'TimeoutError' || issue === 'timeout';
+        return new DirectoryUnavailable(timeout ? 'directory_transport_timeout' : 'directory_request_aborted');
+    }
+    switch (issue) {
+        case 'unavailable':
+            if (detail?.status)
+                return new DirectoryUnavailable('directory_http_unavailable');
+            break;
+        case 'size': return new DirectoryUnavailable('directory_response_limit');
+        case 'format': return new DirectoryUnavailable('directory_response_invalid');
+        case 'challenge': return new DirectoryUnavailable('directory_challenged');
+        case 'redirect': return new DirectoryUnavailable('directory_http_unavailable');
+        case 'tls':
+        case 'mtls':
+        case 'address':
+        case 'origin':
+        case 'request':
+            return new DirectoryUnavailable('directory_transport_' + issue);
+    }
+    return new DirectoryUnavailable(reading || issue === 'body' ? 'directory_response_interrupted' : 'directory_transport_failed');
 }
 async function responseToken(response) {
     if (response.headers.get('cf-mitigated')?.trim().toLowerCase() === 'challenge') {
@@ -83,6 +114,7 @@ export class DirectoryClient {
     challenges;
     cache = new Map();
     inFlight = new Map();
+    failures = new Map();
     controllers = new Set();
     requester;
     closed = false;
@@ -135,20 +167,52 @@ export class DirectoryClient {
         requireFreshDirectory(value.lease, this.options.clock.read());
     }
     async cached(issuer) {
-        const value = this.cache.get(issuer);
-        if (!value)
-            return undefined;
-        try {
-            await this.currentFloor(value);
-            return value;
+        // A concurrent refresh can replace this entry while the durable read
+        // yields. Never evict its replacement or return an invalidated snapshot.
+        for (let attempt = 0; attempt < 2; attempt++) {
+            const value = this.cache.get(issuer);
+            if (!value)
+                return undefined;
+            try {
+                await this.currentFloor(value);
+            }
+            catch (error) {
+                if (this.cache.get(issuer) !== value)
+                    continue;
+                this.cache.delete(issuer);
+                // Evict the unusable object, but keep its diagnostic for exactly the
+                // remaining delay. Another read must never move that deadline.
+                const failure = unavailable(error, 'directory_floor_read_failed');
+                const now = this.options.clock.read();
+                const delay = this.cooldown(issuer, now);
+                if (delay > 0)
+                    this.failures.set(issuer, { bootId: now.bootId, at: now.monotonicMs, delay, reason: failure.reason });
+                throw failure;
+            }
+            if (this.cache.get(issuer) === value)
+                return value;
         }
-        catch {
-            this.cache.delete(issuer);
-            return undefined;
+        throw new DirectoryUnavailable('trust_floor_not_current');
+    }
+    cooldown(issuer, reading) {
+        const send = this.challenges.remainingCooldown(issuer, this.requester, reading);
+        const failure = this.failures.get(issuer);
+        if (!failure)
+            return send;
+        const age = reading.monotonicMs - failure.at;
+        if (failure.bootId !== reading.bootId || age >= failure.delay) {
+            this.failures.delete(issuer);
+            return send;
         }
+        requirePqc(age >= 0, 'clock_reading_invalid');
+        return Math.max(send, failure.delay - age);
     }
     async fetchDirectory(entry) {
-        const pending = this.challenges.issue(entry.issuer, this.requester, this.options.clock.read(), entry.version);
+        const reading = this.options.clock.read();
+        const wait = this.cooldown(entry.issuer, reading);
+        if (wait > 0)
+            throw new DirectoryUnavailable(this.failures.get(entry.issuer)?.reason ?? 'challenge_rate_limited', wait);
+        const pending = this.challenges.issue(entry.issuer, this.requester, reading, entry.version);
         const controller = new AbortController();
         this.controllers.add(controller);
         try {
@@ -163,10 +227,18 @@ export class DirectoryClient {
                 if (this.closed || signal.aborted)
                     throw new DirectoryUnavailable('directory_request_aborted');
             }
-            const response = await this.options.transport(entry.challengeUrl, { method: 'POST', redirect: 'manual', credentials: 'omit',
-                headers: { 'content-type': scoped ? 'application/jose' : 'application/json', accept: 'application/jose' },
-                body, signal });
-            const token = await responseToken(response);
+            let response, token;
+            try {
+                response = await this.options.transport(entry.challengeUrl, { method: 'POST', redirect: 'manual', credentials: 'omit',
+                    headers: { 'content-type': scoped ? 'application/jose' : 'application/json', accept: 'application/jose' },
+                    body, signal });
+                token = await responseToken(response);
+            }
+            catch (error) {
+                if (this.options.selfTransport)
+                    throw error;
+                throw transportFailure(error, signal, response !== undefined);
+            }
             const value = await verifyDirectoryReply(token, { anchor: entry.anchor, pending, challenges: this.challenges, clock: this.options.clock });
             if (this.options.persistVerified) {
                 requireVerifiedDirectory(value);
@@ -181,11 +253,20 @@ export class DirectoryClient {
             if (this.closed || controller.signal.aborted)
                 throw new DirectoryUnavailable('directory_request_aborted');
             this.cache.set(entry.issuer, value);
+            this.failures.delete(entry.issuer);
             return value;
         }
         catch (error) {
             this.challenges.cancel(pending);
-            throw unavailable(error);
+            const failure = unavailable(error);
+            if (!this.closed && !this.options.selfTransport) {
+                const end = validateClockReading(this.options.clock.read());
+                if (end.bootId === reading.bootId && end.monotonicMs >= reading.monotonicMs) {
+                    this.failures.set(entry.issuer, { bootId: end.bootId, at: end.monotonicMs,
+                        delay: RECHALLENGE_COOLDOWN_MS, reason: failure.reason });
+                }
+            }
+            throw failure;
         }
         finally {
             this.controllers.delete(controller);
@@ -208,7 +289,13 @@ export class DirectoryClient {
     }
     async getVerified(issuer) {
         this.configured(issuer);
-        const value = await this.cached(issuer);
+        let value;
+        try {
+            value = await this.cached(issuer);
+        }
+        catch {
+            return this.refresh(issuer);
+        }
         if (value && this.options.clock.read().monotonicMs < value.lease.refreshAtMonotonicMs)
             return value;
         try {
@@ -239,9 +326,9 @@ export class DirectoryClient {
                     throw new DirectoryUnavailable('directory_request_aborted');
                 const reading = this.options.clock.read();
                 requirePqc(reading.bootId === after.bootId && reading.monotonicMs >= after.monotonicMs, 'trust_rechallenge_required');
-                const wait = this.challenges.remainingCooldown(issuer, this.requester, reading);
+                const wait = this.cooldown(issuer, reading);
                 if (wait > 0) {
-                    requirePqc(wait <= 5_000 && waited + wait <= 5_000, 'challenge_rate_limited');
+                    requirePqc(waited + wait <= RECHALLENGE_COOLDOWN_MS, 'challenge_rate_limited');
                     waited += wait;
                     await (this.options.wait ?? waitForCooldown)(wait, cancellation);
                     if (this.closed || cancellation.aborted)
@@ -305,14 +392,23 @@ export class DirectoryClient {
             const refreshable = new Set(['operational_key_unavailable', 'operational_keys_unavailable', 'staged_key_business_denied',
                 'trust_floor_not_current', 'time_disagreement', 'time_uncertain', 'trust_unavailable', 'trust_rechallenge_required']);
             const code = errorCode(error);
+            if (code === 'operational_key_revoked')
+                throw unavailable(error);
             if (!code || !refreshable.has(code))
                 throw error;
             try {
-                value = await this.refresh(issuer);
+                // A finished refresh may already have published the new snapshot.
+                // Otherwise refresh joins the in-flight request, if any. Both paths
+                // run the complete policy, clock and durable-floor checks again.
+                const replacement = this.cache.get(issuer);
+                value = replacement && replacement !== value ? replacement : await this.refresh(issuer);
             }
             catch (refreshError) {
                 if (code === 'time_uncertain' || code === 'time_disagreement')
                     throw new DirectoryUnavailable('time_uncertain');
+                if (refreshError instanceof DirectoryUnavailable && refreshError.retryAfterMs) {
+                    throw new DirectoryUnavailable(code, refreshError.retryAfterMs);
+                }
                 throw refreshError;
             }
             try {
@@ -320,7 +416,7 @@ export class DirectoryClient {
             }
             catch (again) {
                 const repeated = errorCode(again);
-                if (repeated && refreshable.has(repeated))
+                if (repeated && (refreshable.has(repeated) || repeated === 'operational_key_revoked'))
                     throw unavailable(again);
                 throw again;
             }
@@ -337,6 +433,7 @@ export class DirectoryClient {
     async close() {
         this.closed = true;
         this.cache.clear();
+        this.failures.clear();
         for (const controller of this.controllers)
             controller.abort();
         await Promise.allSettled(this.inFlight.values());

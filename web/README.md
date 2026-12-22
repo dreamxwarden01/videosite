@@ -208,6 +208,12 @@ Ed25519 key.
    as peer. Confirm the SSO anchor through your trusted management channel.
    Install the verified public pins and complete `provision-publish`. Use the
    agreed bootstrap assurance. Keep the same operation, identity and pins throughout.
+   Include `expectedPinsDigest` in the top-level publish request and reuse it on retries.
+   Compute the 64-character lowercase digest with
+   `canonicalDigest(validateRuntimeTrustConfig(approvedPins))` from the approved public
+   configuration at review time. Keep the digest separate from the live file.
+   A mismatch stops publication before any state is written. Older callers may omit
+   the field. Existing installation seals still prevent reinitialization.
 3. Run `node scripts/pq-install.js prepare`. It probes Redis and R2, applies
    the baseline and strict migrations, saves a pending identity binding,
    and prints a P-384 public CSR. A retry with the same binding returns the

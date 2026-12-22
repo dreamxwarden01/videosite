@@ -45,6 +45,8 @@ export function parseOperatorRequest(text, service) {
     const value = raw;
     requirePqc(value && value.version === 1 && value.service === service && uuid(value.operationId) && OPERATOR_COMMANDS.includes(value.command), 'operator_input_invalid');
     const command = value.command, extra = command === 'provision-prepare' ? ['initial'] : command === 'provision-publish' ? ['bootstrapAssurance'] : command === 'policy-raise' ? ['peer', 'expectedGeneration', 'expectedDigest', 'businessQuiesced'] : [];
+    if (command === 'provision-publish' && Object.hasOwn(value, 'expectedPinsDigest'))
+        extra.push('expectedPinsDigest');
     members(value, ['version', 'operationId', 'command', 'service', ...extra], 'operator_input_invalid');
     const result = { version: 1, operationId: value.operationId, command, service };
     if (command === 'provision-prepare')
@@ -52,6 +54,10 @@ export function parseOperatorRequest(text, service) {
     if (command === 'provision-publish') {
         requirePqc(value.bootstrapAssurance === 'classical-integrity-at-bootstrap', 'operator_bootstrap_assurance');
         result.bootstrapAssurance = value.bootstrapAssurance;
+        if (Object.hasOwn(value, 'expectedPinsDigest')) {
+            requirePqc(typeof value.expectedPinsDigest === 'string' && /^[a-f0-9]{64}$/.test(value.expectedPinsDigest), 'operator_input_invalid');
+            result.expectedPinsDigest = value.expectedPinsDigest;
+        }
     }
     if (command === 'policy-raise') {
         requirePqc(value.businessQuiesced === true, 'operator_quiescence_required');
@@ -116,8 +122,16 @@ export function operatorPublisher(app, pins) {
         publisherFloor: new DurableState(paths.publisher, { issuer: pins.issuer, storeId: pins.storeId, kind: 'publisher-floor' }, validateTrustFloor), clock, serving: servingInstance(app.build), channelForPurpose: channel, inUsePurposes: () => requiredSigningPurposes(app.service) });
     return { value, clock };
 }
+const operatorTrustErrors = new Set([
+    'trust_required_invalid', 'trust_config_unavailable', 'trust_config_invalid', 'trust_config_path',
+    'trust_config_permissions', 'trust_config_changed', 'trust_config_shape', 'trust_config_identity',
+    'trust_config_peers', 'trust_peer_shape', 'trust_peer_identity', 'trust_peer_duplicate',
+    'trust_origin_invalid', 'trust_sealing_invalid', 'trust_bootstrap_assurance',
+]);
 export function safeOperatorError(error) {
     const value = error, code = typeof value?.code === 'string' ? value.code : typeof value?.message === 'string' ? value.message : '';
+    if (operatorTrustErrors.has(code))
+        return code;
     return /^(operator_[a-z_]+|state_(?:io_fault|unavailable|conflict|invalid)|host_time_[a-z_]+|publisher_[a-z_]+|rotation_[a-z_]+|provision_[a-z_]+|time_uncertain)$/.test(code) && code.length <= 100 ? code : 'operator_unavailable';
 }
 export async function executeOperator(request, app) {
@@ -125,17 +139,20 @@ export async function executeOperator(request, app) {
     let runtime, failed = false;
     try {
         request = parseOperatorRequest(canonicalJson(request), app.service);
+        // A request-scoped digest cannot reopen an installation with a stored seal.
+        const provisioning = request.command.startsWith('provision-');
+        if (provisioning)
+            requirePqc(app.expectedTrustConfigDigest === undefined, 'operator_already_sealed');
         if (mutating || request.command === 'canary')
             assertHostTimeReady(app.hostTimeReadyFile);
-        if (request.command.startsWith('provision-')) {
-            requirePqc(app.expectedTrustConfigDigest === undefined, 'operator_already_sealed');
+        if (provisioning) {
             const saved = await initialRecord(request, app), tool = new InitialProvisioner({ directory: app.paths.stateDirectory, sealing: app.sealing });
             try {
                 if (request.command === 'provision-prepare')
                     return await tool.prepareInitial(saved);
                 if (request.command === 'provision-inspect')
                     return await tool.inspectInitial(saved);
-                return await tool.publishInitial(saved, app.paths.file, request.bootstrapAssurance);
+                return await tool.publishInitial(saved, app.paths.file, request.bootstrapAssurance, request.expectedPinsDigest);
             }
             finally {
                 tool.close();
