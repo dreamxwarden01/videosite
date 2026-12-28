@@ -15,11 +15,11 @@ const SID = '00000000-0000-4000-8000-000000000002';
 const TOKEN = 'synthetic.' + 'x'.repeat(16000) + '.signature';
 function fixture({ persistent = false, secure = true } = {}) {
     const flowDb = flowFixture();
-    const routes = new Map(), deleted = [], created = [], logs = [], jar = { oidc_idt: TOKEN };
+    const routes = new Map(), deleted = [], created = [], completed = [], logs = [], jar = { oidc_idt: TOKEN };
     const user = { user_id: SUB.replaceAll('-', ''), sso_avatar: null };
     const claims = { sub: SUB, sid: SID, sess_persistent: persistent, sess_exp: Math.floor(Date.now() / 1000) + 3600 };
     const authority = { role_id: 'member', session_generation: '7', blocked: false, effects_pending: false };
-    let current = null, sequence = 0, verified = 0, verifyFailure = false;
+    let failCompletion = false, current = null, sequence = 0, verified = 0, verifyFailure = false;
     let evidence = null, checkPolicy = async () => true, rotated = 0;
     const dependencies = {
         express: { Router: () => ({
@@ -53,7 +53,13 @@ function fixture({ persistent = false, secure = true } = {}) {
         '../lib/sessionSignaturePolicy': signaturePolicy,
         '../middleware/stepup': {},
         '../middleware/auth': { SESSION_COOKIE: 'sid', getClientIp: () => '192.0.2.1' },
-        '../services/userService': { findOrCreateBySub: async value => { assert.equal(value, claims); return user; } },
+        '../services/userService': {
+            findOrCreateBySub: async value => { assert.equal(value, claims); return user; },
+            recordSignIn: async (...args) => {
+                if (failCompletion) throw new Error('synthetic_record_failure');
+                completed.push(args);
+            },
+        },
         '../services/ssoRoleAuthority': { service: () => ({ applyLogin: async () => authority, read: async () => authority }) },
         '../lib/ssoRoleProtocol': roleProtocol,
     };
@@ -74,8 +80,10 @@ function fixture({ persistent = false, secure = true } = {}) {
         await routes.get(method + ' ' + route)({ query, cookies: { ...jar }, headers: { host: 'video.example.invalid' } }, res);
         return { ...res, changed, cleared };
     }
-    return { jar, created, deleted, logs, flowDb, get verified() { return verified; }, get rotated() { return rotated; },
+    return { jar, created, deleted, completed, logs, flowDb, get verified() { return verified; }, get rotated() { return rotated; },
         setEvidence(value) { evidence = value; }, setPolicy(value) { checkPolicy = value; },
+        failCompletion() { failCompletion = true; },
+        denySession() { authority.blocked = true; },
         setCurrent(value) { current = value; }, failVerification() { verifyFailure = true; }, request,
         async begin() {
             const response = await request('GET', '/auth/login', { returnTo: '/courses/12?tab=materials' });
@@ -84,6 +92,27 @@ function fixture({ persistent = false, secure = true } = {}) {
         },
     };
 }
+test('only a completed login marks the directory, after the final policy checks', async () => {
+    for (const mode of ['success', 'signature', 'authority', 'storage']) {
+        const f = fixture(), start = await f.begin();
+        let checks = 0;
+        if (mode === 'signature') f.setPolicy(async () => ++checks < 3);
+        if (mode === 'authority') f.denySession();
+        if (mode === 'storage') f.failCompletion();
+        const result = await f.request('GET', '/auth/callback', { state: start.flow.state, code: 'synthetic-code' });
+        assert.equal(f.created.length, 1, mode);
+        if (mode === 'success') {
+            assert.deepEqual(f.completed, [[SUB.replaceAll('-', ''), 'new-local-session']]);
+            assert.equal(f.jar.sid, 'new-local-session');
+        } else {
+            assert.equal(f.completed.length, 0, mode);
+            assert.deepEqual(f.deleted, ['new-local-session']);
+            assert.equal(f.jar.sid, undefined);
+            if (mode !== 'authority') assert.equal(result.statusCode, 503);
+        }
+    }
+});
+
 test('login admission denial preserves existing flow cookies and never redirects or creates a session', async () => {
     const f = fixture(); await f.begin(); const before = { ...f.jar };
     f.flowDb.service.saveFlow = async () => null;

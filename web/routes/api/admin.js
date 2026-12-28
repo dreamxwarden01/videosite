@@ -33,7 +33,7 @@ const MODULE_LABELS = ['week', 'chapter', 'module', 'unit', 'lesson', 'section',
 const normModuleLabel = (v) => (typeof v === 'string' && MODULE_LABELS.includes(v.trim().toLowerCase())) ? v.trim().toLowerCase() : null;
 
 // Services - Users
-const { getUserById, listUsers } = require('../../services/userService');
+const { getUserById, listUsers, countDirectoryMembersByRole } = require('../../services/userService');
 const { ALL_PERMISSIONS, getUserOverrides, setUserOverride, getRolePermissions, setRolePermissions, resolveAuthBundle } = require('../../services/permissionService');
 const { PERMISSION_PREREQS, validatePermissionSet } = require('../../services/permissionConstants');
 const { stripToHost, isValidHost } = require('../../services/hostValidation');
@@ -671,7 +671,7 @@ router.get('/admin/roles', requireAuth, checkPermission('manageRoles'), requireS
 
         // Per-role member counts + which role is the registration default (for
         // the "N members" line + the "default" pill).
-        const [countRows] = await getPool().execute('SELECT role_id, COUNT(*) AS n FROM users GROUP BY role_id');
+        const countRows = await countDirectoryMembersByRole();
         const memberCounts = {};
         for (const row of countRows) memberCounts[row.role_id] = row.n;
         const { getSetting } = require('../../services/cache/settingsCache');

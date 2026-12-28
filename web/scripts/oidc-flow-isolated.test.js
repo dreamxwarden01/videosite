@@ -58,7 +58,7 @@ test('real Redis opaque OIDC flows resist cookie replay and consume atomically',
     '../services/sessionSignature': { checkSessionSignature: async () => true }, '../lib/sessionSignaturePolicy': require('../lib/sessionSignaturePolicy'),
     '../config/session': { createSession: async (...args) => { created.push(args); return 'new-local-session'; }, deleteSessionsBySsoSid: async () => {}, getSessionMaxDays: async () => 3, deleteSession: async () => {} },
     '../middleware/stepup': {}, '../middleware/auth': { SESSION_COOKIE: 'sid', getClientIp: () => '127.0.0.1' },
-    '../services/userService': { findOrCreateBySub: async claims => ({ user_id: claims.sub.replaceAll('-', ''), sso_avatar: null }) },
+    '../services/userService': { findOrCreateBySub: async claims => ({ user_id: claims.sub.replaceAll('-', ''), sso_avatar: null }), recordSignIn: async () => {} },
     '../services/ssoRoleAuthority': { service: () => ({ applyLogin: async () => ({ role_id: 2, session_generation: '0' }), read: async () => ({ blocked: false, effects_pending: false, session_generation: '0' }) }) },
     '../lib/ssoRoleProtocol': require('../lib/ssoRoleProtocol'),
    };

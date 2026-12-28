@@ -1,4 +1,5 @@
 const { getPool, idBuf } = require('../config/database');
+const { ACCESS_JOIN, DIRECTORY_USERS } = require('./userDirectory');
 const permCache = require('./cache/permissionCache');
 const userCache = require('./cache/userCache');
 const { subject, profileText } = require('../lib/ssoRoleProtocol');
@@ -29,8 +30,8 @@ async function createMissingBySub(sub, profile, roleId, { connection = null } = 
         && new RegExp('^' + sub + '-[0-9a-f]{16}\\.webp$').test(profile.picture) ? profile.picture : null;
     for (let attempt = 0; attempt < 5; attempt++) {
         try {
-            await db.execute(`INSERT INTO users(user_id,username,display_name,email,sso_avatar,role_id)
-                VALUES(?,?,?,?,?,?)`, [id, username, displayName, email, picture, roleId]);
+            await db.execute(`INSERT INTO users(user_id,username,display_name,email,sso_avatar,role_id,has_signed_in)
+                VALUES(?,?,?,?,?,?,0)`, [id, username, displayName, email, picture, roleId]);
             return { user: await read(), created: true };
         } catch (error) {
             if (error.code !== 'ER_DUP_ENTRY') throw error;
@@ -59,9 +60,6 @@ async function createMissingBySub(sub, profile, roleId, { connection = null } = 
 
 // The authority record is the access state; do not maintain another mutable
 // active flag on users. Legacy users without a confirmed observation are unknown.
-const ACCESS_JOIN = `LEFT JOIN sso_role_authority a ON a.subject_id=LOWER(CONCAT(
-    SUBSTR(HEX(u.user_id),1,8),'-',SUBSTR(HEX(u.user_id),9,4),'-',SUBSTR(HEX(u.user_id),13,4),'-',
-    SUBSTR(HEX(u.user_id),17,4),'-',SUBSTR(HEX(u.user_id),21,12)))`;
 const ACCESS_STATUS = `CASE
     WHEN a.account_status IN ('disabled','locked','deleted') THEN a.account_status
     WHEN a.account_status='not_found' THEN 'deleted'
@@ -131,6 +129,25 @@ async function findOrCreateBySub(claims) {
     return refreshLoginProfile(pool, hexId, claims, result.user);
 }
 
+// The login callback calls this only once its final policy checks pass.
+// A provisioning event or a partial callback must never mark a first login.
+async function recordSignIn(userId, sessionId) {
+    const pool = getPool(), key = [idBuf(userId), sessionId];
+    const [result] = await pool.execute(
+        `UPDATE users u SET has_signed_in=1, updated_at=u.updated_at
+         WHERE u.user_id=? AND (u.has_signed_in IS NULL OR u.has_signed_in=0)
+           AND EXISTS (SELECT 1 FROM sessions s WHERE s.user_id=u.user_id AND s.session_id=?)`,
+        key
+    );
+    if (result.affectedRows) return;
+    // A concurrent successful login may have marked the same user.
+    const [[completed]] = await pool.execute(
+        `SELECT 1 FROM users u JOIN sessions s ON s.user_id=u.user_id
+         WHERE u.user_id=? AND s.session_id=? AND u.has_signed_in=1`, key
+    );
+    if (!completed) throw new Error('sign_in_record_unavailable');
+}
+
 async function getUserById(userId) {
     const pool = getPool();
     const [rows] = await pool.execute(
@@ -140,7 +157,9 @@ async function getUserById(userId) {
          WHERE u.user_id = ?`,
         [idBuf(userId)]
     );
-    return rows[0] || null;
+    if (!rows[0]) return null;
+    const { has_signed_in, ...profile } = rows[0];
+    return profile;
 }
 
 async function updateUser(userId, updates, { connection = null, invalidate = true } = {}) {
@@ -198,10 +217,12 @@ async function listUsers(actingUserLevel, page = 1, limit = 10, dir = 'DESC', se
 
     // permission_level >= acting level: same-or-lower privilege, which INCLUDES
     // the acting admin (self) and same-level peers. Higher-priv users
-    // (strictly lower level) stay hidden. Count and rows share BOTH the level
-    // predicate and the search predicate so the pager total never desyncs.
+    // (strictly lower level) stay hidden. Apply visibility before paging.
+    const directory = `FROM users u JOIN roles r ON u.role_id = r.role_id
+        ${ACCESS_JOIN}
+        WHERE r.permission_level >= ? AND ${DIRECTORY_USERS}${searchSql}`;
     const [countRows] = await pool.execute(
-        `SELECT COUNT(*) as total FROM users u JOIN roles r ON u.role_id = r.role_id WHERE r.permission_level >= ?${searchSql}`,
+        `SELECT COUNT(*) as total ${directory}`,
         [level, ...likeParams]
     );
     const total = countRows[0].total;
@@ -215,9 +236,7 @@ async function listUsers(actingUserLevel, page = 1, limit = 10, dir = 'DESC', se
         `SELECT u.user_id, u.username, u.display_name, u.email, u.role_id, u.created_at,
                 u.sso_avatar AS avatar,
                 r.role_name, r.permission_level, ${ACCESS_STATUS}
-         FROM users u JOIN roles r ON u.role_id = r.role_id
-         ${ACCESS_JOIN}
-         WHERE r.permission_level >= ?${searchSql}
+         ${directory}
          ORDER BY r.permission_level ${orderDir},
                   u.display_name ${orderDir},
                   u.user_id ${orderDir}
@@ -233,7 +252,18 @@ async function listUsers(actingUserLevel, page = 1, limit = 10, dir = 'DESC', se
     };
 }
 
+async function countDirectoryMembersByRole() {
+    const [rows] = await getPool().execute(
+        `SELECT u.role_id, COUNT(*) AS n FROM users u
+         ${ACCESS_JOIN}
+         WHERE ${DIRECTORY_USERS} GROUP BY u.role_id`
+    );
+    return rows;
+}
+
 module.exports = {
+    countDirectoryMembersByRole,
+    recordSignIn,
     createMissingBySub,
     findOrCreateBySub,
     getUserById,

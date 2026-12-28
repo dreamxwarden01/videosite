@@ -18,7 +18,7 @@ test('Video v2 durable receipts and domain effects on real SQL/Redis', { skip: !
     const rawPool = mysql.createPool({ ...productionOptions, host: dbUrl.hostname, port: Number(dbUrl.port), user: decodeURIComponent(dbUrl.username),
         password: decodeURIComponent(dbUrl.password), database: dbUrl.pathname.slice(1), connectionLimit: 8 });
     const prefix = 'v2_' + crypto.randomBytes(5).toString('hex') + '_';
-    const tables = ['roles', 'users', 'sessions', 'site_settings', 'sso_catalog_state', 'sso_pending_events', 'sso_role_authority', 'sso_role_inbox', 'sso_session_state', 'sso_event_inbox_v2', 'schema_migrations'];
+    const tables = ['roles', 'users', 'sessions', 'watch_progress', 'site_settings', 'sso_catalog_state', 'sso_pending_events', 'sso_role_authority', 'sso_role_inbox', 'sso_session_state', 'sso_event_inbox_v2', 'schema_migrations'];
     const mapSql = sql => sql.split(/('(?:''|\\.|[^'])*')/g).map((part, index) => {
         if (index % 2) {
             // Schema probes use a literal table name; ordinary values such as
@@ -57,7 +57,8 @@ test('Video v2 durable receipts and domain effects on real SQL/Redis', { skip: !
         await redis.ping();
         await pool.execute('CREATE TABLE roles(role_id INT PRIMARY KEY,role_name VARCHAR(100),permission_level INT,is_system TINYINT)');
         await pool.execute('CREATE TABLE site_settings(setting_key VARCHAR(50) PRIMARY KEY,setting_value TEXT)');
-        await pool.execute('CREATE TABLE users(user_id BINARY(16) PRIMARY KEY,role_id INT,username VARCHAR(50) UNIQUE,display_name VARCHAR(100),email VARCHAR(255) UNIQUE,sso_avatar VARCHAR(80))');
+        await pool.execute('CREATE TABLE users(user_id BINARY(16) PRIMARY KEY,role_id INT,username VARCHAR(50) UNIQUE,display_name VARCHAR(100),email VARCHAR(255) UNIQUE,sso_avatar VARCHAR(80),updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP)');
+        await pool.execute('CREATE TABLE watch_progress(user_id BINARY(16) PRIMARY KEY)');
         const schema = fs.readFileSync(path.join(__dirname, '../db/schema.sql'), 'utf8');
         const sessionDdl = schema.match(/CREATE TABLE IF NOT EXISTS `sessions` \([\s\S]*?\) ENGINE=[^;]+;/)?.[0];
         assert.ok(sessionDdl);
@@ -69,6 +70,7 @@ test('Video v2 durable receipts and domain effects on real SQL/Redis', { skip: !
         await require('../db/ssoAccountStatusMigration').migrateSsoAccountStatus(pool);
         await require('../db/ssoSessionMigration').migrateSsoSessions(pool);
         await require('../db/sessionSignatureMigration').migrateSessionSignature(pool);
+        await require('../db/userDirectoryMigration').migrateUserDirectory(pool);
         await require('../db/ssoEventV2Migration').migrateSsoEventV2(pool);
         await require('../db/ssoEventV2Migration').migrateSsoEventV2(pool);
         await pool.execute("INSERT INTO roles VALUES(0,'Root',0,1),(2,'Member',10,1)");

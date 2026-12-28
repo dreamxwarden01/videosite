@@ -36,11 +36,34 @@ test('actual installed boot asserts v2 schema after lenient migrations and canno
         const run = vm.runInNewContext(code, { pqBootstrap: { required }, process: { env: { DB_HOST: 'fixture', DB_NAME: 'fixture' } }, shuttingDown: false, safeError: () => 'synthetic', console: { error() {} },
             require: id => ({ './db/migrations': { runMigrations: async options => { strict = options.strict; throw Error('migration_failed'); } },
                 './lib/ssoProtocolPolicy': { BACKCHANNEL_PROTOCOL: version }, './config/database': { getPool: () => ({}) },
+                './db/userDirectoryMigration': { reconcileUserDirectory: async () => {} },
                 './db/ssoEventV2Migration': { assertSsoEventV2Ready: async () => { checked++; throw Error('schema_missing'); } } })[id] });
         if (required) await assert.rejects(run, /migration_failed/);
         else if (version === 2) await assert.rejects(run, /schema_missing/);
         else await run;
         assert.equal(strict, required);
         assert.equal(checked, !required && version === 2 ? 1 : 0);
+    }
+});
+
+test('installed startup cannot swallow a missing 058 marker on either backchannel', async () => {
+    const server = fs.readFileSync(path.join(__dirname, '../server.js'), 'utf8');
+    const start = server.indexOf('    if (process.env.DB_HOST && process.env.DB_NAME)', server.indexOf('// Run database migrations'));
+    const end = server.indexOf('\n    if (shuttingDown) return;', start);
+    assert.ok(start > 0 && end > start);
+    const code = '(async()=>{' + server.slice(start, end) + '})()';
+    for (const version of [1, 2]) for (const required of [true, false]) {
+        const run = vm.runInNewContext(code, {
+            process: { env: { DB_HOST: 'fixture', DB_NAME: 'fixture' } }, pqBootstrap: { required },
+            shuttingDown: false, safeError: () => 'synthetic', console: { error() {} },
+            require: id => ({
+                './db/migrations': { runMigrations: async () => { if (!required) throw Error('legacy migrations failed'); } },
+                './lib/ssoProtocolPolicy': { BACKCHANNEL_PROTOCOL: version },
+                './config/database': { getPool: () => ({}) },
+                './db/ssoEventV2Migration': { assertSsoEventV2Ready: async () => {} },
+                './db/userDirectoryMigration': { reconcileUserDirectory: async () => { throw Error('missing 058'); } },
+            })[id],
+        });
+        await assert.rejects(run, /missing 058/);
     }
 });

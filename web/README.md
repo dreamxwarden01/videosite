@@ -27,6 +27,57 @@ stored version so an older response cannot replace newer authorization. Upgrade
 DreamSSO's role-event schema and server before upgrading the relying party, and
 preserve synchronization metadata with database backups.
 
+### Who appears in Users
+
+The directory lists people with a current VideoSite role and people who
+completed a VideoSite sign-in at least once. A grant with a profile can
+populate the directory before the first sign-in. Removing that grant hides
+a new user who never signed in. A grant held for a fresh authority check
+becomes visible after confirmation. Previously signed-in users stay listed
+with their access status. The same visibility rule applies to user search,
+pagination, role counts and enrollment pickers. Existing administrator
+level restrictions still apply. Hiding an entry leaves permissions,
+enrollments, content and history intact.
+
+Migration `058_user_directory_sign_in` adds the nullable `users.has_signed_in`
+column. A new mirror starts at zero. The login callback records one after
+the final session and policy checks. During upgrade a completed step-up,
+session activity after sign-in or watch progress provides positive evidence
+of prior use. A pre-created profile or a session row by itself cannot prove
+completion. For older rows without conclusive evidence the marker stays
+NULL. A current grant still makes them visible. With neither evidence nor a
+current grant, their data remains stored and the directory hides them.
+This includes people whose only sign-in evidence has already expired.
+The marker never grants access.
+
+Installed servers require both the 058 migration receipt and a readable,
+nullable sign-in marker before serving requests or passing the startup
+health check. This includes non-PQ deployments. A missing column with an
+existing receipt requires schema repair. Do not clear migration history.
+Check ALTER and UPDATE on users and SELECT on users, sessions and
+watch_progress. Check any column-level grants for the new field on INSERT,
+UPDATE and SELECT.
+
+Keep one writer version. Allow the old Web process to drain requests and
+complete its final Redis flush during graceful shutdown. On rollback,
+leave the marker and receipt in place. Older code can omit the column
+but cannot record sign-ins. Each subsequent startup reconciles both NULL
+and zero markers against the available SQL evidence before admitting
+requests, even when 058 is already recorded.
+
+Activity is normally flushed every 15 minutes. The shutdown drain is
+best effort, so check for delayed session and watch-progress writes. If
+writes land after startup, rerun the following from the updated Web
+container once they reach SQL, before expiring the relevant sessions.
+
+```sh
+node scripts/reconcile-user-directory.js
+```
+
+The command checks 058 first, reports only the number of newly confirmed
+sign-ins and can be repeated. It does not flush Redis, clear markers,
+restore access or reconstruct evidence that no longer exists.
+
 ### Signed backchannel v2
 
 `SSO_BACKCHANNEL_PROTOCOL` is an exact process-level `1` or `2` setting (default

@@ -1,4 +1,5 @@
 const { getPool, idBuf } = require('../config/database');
+const { ACCESS_JOIN, DIRECTORY_USERS } = require('./userDirectory');
 const { resolvePermissions } = require('./permissionService');
 const enrollmentCache = require('./cache/enrollmentCache');
 const watchProgressCache = require('./cache/watchProgressCache');
@@ -116,6 +117,7 @@ async function getEnrollableStudents(actingUserLevel) {
         `SELECT u.user_id, u.username, u.display_name, u.sso_avatar AS avatar
          FROM users u
          JOIN roles r ON u.role_id = r.role_id
+         ${ACCESS_JOIN}
          LEFT JOIN role_permissions rp
                 ON rp.role_id = u.role_id
                AND rp.permission_key = 'allCourseAccess'
@@ -123,7 +125,7 @@ async function getEnrollableStudents(actingUserLevel) {
          LEFT JOIN user_permission_overrides o
                 ON o.user_id = u.user_id
                AND o.permission_key = 'allCourseAccess'
-         WHERE r.permission_level > ?
+         WHERE r.permission_level > ? AND ${DIRECTORY_USERS}
            AND (
                -- effective allCourseAccess is FALSE: either an explicit
                -- force-off override (value 2), or no override AND the role
@@ -252,8 +254,9 @@ async function getAllUsersWithEnrollment(courseId, actingUserLevel) {
                 IF(e.enrollment_id IS NOT NULL, 1, 0) as is_enrolled
          FROM users u
          JOIN roles r ON u.role_id = r.role_id
+         ${ACCESS_JOIN}
          LEFT JOIN enrollments e ON u.user_id = e.user_id AND e.course_id = ?
-         WHERE r.permission_level > ?
+         WHERE r.permission_level > ? AND ${DIRECTORY_USERS}
          ORDER BY u.username`,
         [courseId, actingUserLevel]
     );

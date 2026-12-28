@@ -123,6 +123,7 @@ router.post('/api/install/infra', async (req, res) => {
         try {
             const { runMigrations } = require('../db/migrations');
             await runMigrations({ strict: true });
+            await require('../db/userDirectoryMigration').assertUserDirectoryReady(require('../config/database').getPool());
         } catch (err) {
             console.error('Install migrations failed:', err);
             return res.status(500).json({ errors: { dbName: 'Migrations failed: ' + err.message } });

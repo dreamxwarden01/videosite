@@ -25,7 +25,9 @@ test('VideoSite SQL outbox and authority/cache/session integration', { skip: !en
             sso_avatar VARCHAR(80),created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
             updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP)`);
         await pool.execute(`CREATE TABLE sessions(session_id VARCHAR(128) PRIMARY KEY,user_id BINARY(16),
-            last_sign_in DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),sso_expires_at DATETIME(6) NULL)`);
+            last_sign_in DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),sso_expires_at DATETIME(6) NULL,
+            last_seen DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),stepup_at DATETIME NULL)`);
+        await pool.execute('CREATE TABLE watch_progress(user_id BINARY(16),video_id INT,PRIMARY KEY(user_id,video_id))');
         await require('../db/ssoRoleMigration').migrateSsoRoles(pool);
         await require('../db/ssoRoleMigration').migrateSsoRoles(pool);
         await require('../db/ssoAccountStatusMigration').migrateSsoAccountStatus(pool);
@@ -461,6 +463,75 @@ test('VideoSite SQL outbox and authority/cache/session integration', { skip: !en
             invalidateUser:users.invalidateUserCaches,deleteUserSessions:sessions.deleteUserSessions,
             fetchAccessState:async()=>({roleId:2,version:{epoch,revision:'2'},accountStatus:'active',allowed:true}),...extra});
         const rowFor = async uid => (await pool.execute('SELECT * FROM users WHERE user_id=?',[Buffer.from(uid.replace(/-/g,''),'hex')]))[0][0];
+        await t.test('058 readiness checks the receipt and the actual column, then retries safely', async () => {
+            const { assertUserDirectoryReady, migrateUserDirectory } = require('../db/userDirectoryMigration');
+            await pool.execute('CREATE TABLE schema_migrations(migration_id VARCHAR(100) PRIMARY KEY)');
+            await pool.execute("INSERT INTO schema_migrations VALUES('058_user_directory_sign_in')");
+            await assert.rejects(assertUserDirectoryReady(pool), /migration 058/);
+            await pool.execute('DELETE FROM schema_migrations');
+            const withoutDdl = { execute(sql, params) {
+                if (sql.startsWith('ALTER TABLE')) throw Error('ALTER unavailable');
+                return pool.execute(sql, params);
+            } };
+            await assert.rejects(migrateUserDirectory(withoutDdl), /ALTER unavailable/);
+            await assert.rejects(assertUserDirectoryReady(pool), /migration 058/);
+            await migrateUserDirectory(pool);
+            await assert.rejects(assertUserDirectoryReady(pool), /migration 058/);
+            await migrateUserDirectory(pool);
+            await pool.execute("INSERT INTO schema_migrations VALUES('058_user_directory_sign_in')");
+            await assertUserDirectoryReady(pool);
+        });
+        await t.test('directory migration backfills only prior use and preserves ambiguous legacy rows', async () => {
+            const migrate = require('../db/userDirectoryMigration').migrateUserDirectory;
+            const refs = ['unknown','partial','seen','elevated','watched'].map(kind =>
+                ({ kind, id: crypto.randomUUID(), name: 'legacy-fixture-' + kind }));
+            for (const { kind, id, name } of refs) {
+                const key = Buffer.from(id.replaceAll('-', ''), 'hex');
+                await pool.execute("INSERT INTO users(user_id,role_id,username,updated_at) VALUES(?,2,?,'2020-01-01')", [key, name]);
+                if (kind === 'watched') await pool.execute('INSERT INTO watch_progress VALUES(?,1)', [key]);
+                else if (kind !== 'unknown') {
+                    await pool.execute(`INSERT INTO sessions(session_id,user_id,last_sign_in,last_seen,stepup_at)
+                        VALUES(?,?,'2020-01-01',?,?)`, [name, key, kind === 'seen' ? '2020-01-02' : '2020-01-01',
+                        kind === 'elevated' ? '2020-01-02' : null]);
+                }
+            }
+            await migrate(pool);
+            await migrate(pool);
+            for (const { kind, id } of refs) {
+                const row = await rowFor(id);
+                assert.equal(row.has_signed_in, ['unknown','partial'].includes(kind) ? null : 1);
+                assert.equal(row.updated_at.getFullYear(), 2020);
+            }
+            const old = await users.listUsers(0,1,20,'ASC','legacy-fixture-');
+            assert.equal(Number(old.total),3);
+            assert.deepEqual(old.users.map(u=>u.username).sort(),
+                refs.filter(({kind})=>!['unknown','partial'].includes(kind)).map(u=>u.name).sort());
+        });
+        await t.test('058 reconciliation catches delayed activity after rollback and keeps evidence-free rows hidden', async () => {
+            const { reconcileUserDirectory } = require('../db/userDirectoryMigration');
+            const refs = [null, 0, null, 0, 1].map((value, i) => ({
+                key: Buffer.from(crypto.randomUUID().replaceAll('-', ''), 'hex'), value, name: 'retry-fixture-' + i,
+            }));
+            for (const { key, value, name } of refs) {
+                await pool.execute("INSERT INTO users(user_id,role_id,username,has_signed_in,updated_at) VALUES(?,2,?,?,'2020-01-01')",
+                    [key, name, value]);
+                await pool.execute(`INSERT INTO sessions(session_id,user_id,last_sign_in,last_seen)
+                    VALUES(?,?,'2020-01-01','2020-01-01')`, [name, key]);
+            }
+            await reconcileUserDirectory(pool);
+            // A later session flush, or an older writer persisting a watch.
+            await pool.execute("UPDATE sessions SET last_seen='2020-01-02' WHERE session_id=?", [refs[0].name]);
+            await pool.execute('INSERT INTO watch_progress VALUES(?,1)', [refs[1].key]);
+            assert.equal(await reconcileUserDirectory(pool), 2);
+            assert.equal(await reconcileUserDirectory(pool), 0);
+            const [rows] = await pool.execute(`SELECT has_signed_in, YEAR(updated_at) AS yr FROM users
+                WHERE username LIKE 'retry-fixture-%' ORDER BY username`);
+            assert.deepEqual(rows.map(r=>r.has_signed_in), [1, 1, null, 0, 1]);
+            assert.ok(rows.every(r=>Number(r.yr)===2020));
+            const visible = await users.listUsers(0,1,20,'ASC','retry-fixture-');
+            assert.deepEqual(visible.users.map(u=>u.username).sort(), [refs[0].name,refs[1].name,refs[4].name]);
+            await pool.execute('DROP TABLE schema_migrations');
+        });
         await t.test('active seed creates a directory user and enrollment candidate before first login',async()=>{
             await pool.execute('CREATE TABLE role_permissions(role_id INT,permission_key VARCHAR(80),granted TINYINT)');
             await pool.execute('CREATE TABLE user_permission_overrides(user_id BINARY(16),permission_key VARCHAR(80),override_value INT)');
@@ -475,15 +546,17 @@ test('VideoSite SQL outbox and authority/cache/session integration', { skip: !en
             const [[sessionsRow]]=await pool.execute('SELECT COUNT(*) n FROM sessions WHERE user_id=?',[row.user_id]);assert.equal(Number(sessionsRow.n),0);
         });
         await t.test('seeded revocation preserves directory, avatar, enrollment and progress; late seed cannot overwrite login',async()=>{
-            await pool.execute('CREATE TABLE enrollments(user_id BINARY(16),course_id INT,PRIMARY KEY(user_id,course_id))');
-            await pool.execute('CREATE TABLE watch_progress(user_id BINARY(16),video_id INT,PRIMARY KEY(user_id,video_id))');
+            await pool.execute('CREATE TABLE enrollments(enrollment_id INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,user_id BINARY(16),course_id INT,UNIQUE(user_id,course_id))');
             const uid=crypto.randomUUID(),reader=makeProvisioner(),ev=provisionEvent(uid),id=Buffer.from(uid.replace(/-/g,''),'hex');
             await reader.processEvent(ev);
             await users.findOrCreateBySub({sub:uid,name:'New login name',email:'new-'+uid+'@example.test'});
             await reader.applyLogin({sub:uid,app_role:2,app_role_epoch:epoch,app_role_revision:'1'});
             await reader.processEvent({...ev,id:crypto.randomUUID()});assert.equal((await rowFor(uid)).display_name,'New login name');
-            await pool.execute('INSERT INTO enrollments VALUES(?,7)',[id]);await pool.execute('INSERT INTO watch_progress VALUES(?,9)',[id]);
+            await pool.execute('INSERT INTO enrollments(user_id,course_id) VALUES(?,7)',[id]);await pool.execute('INSERT INTO watch_progress VALUES(?,9)',[id]);
             await pool.execute("INSERT INTO sessions(session_id,user_id) VALUES(?,?)",['seed-session-'+uid,id]);
+            assert.equal((await rowFor(uid)).has_signed_in,0);
+            await users.recordSignIn(id, 'seed-session-'+uid);
+            await users.recordSignIn(id, 'seed-session-'+uid);
             await reader.processEvent({id:crypto.randomUUID(),payload:{sub:uid,role_id:null,account_status:'active',authority_epoch:epoch,authority_revision:'2'}});
             await reader.processEvent({...ev,id:crypto.randomUUID()});
             const row=await rowFor(uid);assert.equal(row.display_name,'New login name');assert.equal(row.sso_avatar,seed(uid).picture);
@@ -491,6 +564,39 @@ test('VideoSite SQL outbox and authority/cache/session integration', { skip: !en
             const [[progress]]=await pool.execute('SELECT COUNT(*) n FROM watch_progress WHERE user_id=?',[id]);assert.equal(Number(progress.n),1);
             const [[session]]=await pool.execute('SELECT COUNT(*) n FROM sessions WHERE user_id=?',[id]);assert.equal(Number(session.n),0);
             assert.equal((await users.getUserById(uid.replace(/-/g,''))).access_status,'no_access');
+            assert.equal(row.has_signed_in,1);
+            assert.equal(Number((await users.listUsers(0,1,10,'ASC',row.username)).total),1);
+        });
+        await t.test('a revoked never-signed-in mirror stays stored but leaves lists, search, counts and pickers', async () => {
+            const uid=crypto.randomUUID(),id=Buffer.from(uid.replaceAll('-',''),'hex'),profile=seed(uid);
+            const reader=makeProvisioner({fetchAccessState:async()=>({roleId:2,version:{epoch,revision:'3'},accountStatus:'active',allowed:true})});
+            const enrollments=require('../services/enrollmentService');
+            const members=async()=>Number((await users.countDirectoryMembersByRole()).find(r=>r.role_id===2).n);
+            const initial=await members();
+            const check=async visible=>{
+                const page=await users.listUsers(0,4,1,'DESC',profile.preferred_username);
+                assert.equal(Number(page.total),Number(visible));
+                assert.equal(page.users.length,Number(visible));
+                assert.equal(page.page,1);
+                assert.equal(await members(),initial+Number(visible));
+                for(const rows of [await enrollments.getEnrollableStudents(0),await enrollments.getAllUsersWithEnrollment(7,0)])
+                    assert.equal(rows.some(row=>row.user_id.equals(id)),visible);
+                assert.equal((await rowFor(uid)).has_signed_in,0);
+            };
+            await reader.processEvent(provisionEvent(uid));
+            await check(true);
+            assert.equal(Number((await users.listUsers(11,1,10,'DESC',profile.preferred_username)).total),0);
+            await assert.rejects(users.recordSignIn(id, 'missing-session'),/sign_in_record_unavailable/);
+            await pool.execute('INSERT INTO enrollments(user_id,course_id) VALUES(?,7)',[id]);
+            await reader.processEvent({id:crypto.randomUUID(),payload:{sub:uid,role_id:null,account_status:'active',authority_epoch:epoch,authority_revision:'2'}});
+            await check(false);
+            assert.equal((await pool.execute('SELECT COUNT(*) AS n FROM enrollments WHERE user_id=?',[id]))[0][0].n.toString(),'1');
+            await reader.processEvent(provisionEvent(uid,'3'));
+            await check(false); // The fresh account pull must settle the earlier denial.
+            await reader.refresh(uid);
+            await check(true);
+            await reader.processEvent({id:crypto.randomUUID(),payload:{sub:uid,role_id:2,account_status:'disabled',authority_epoch:epoch,authority_revision:'4'}});
+            await check(false);
         });
         await t.test('stale, contradictory and foreign-lineage seeds never create users',async()=>{
             for(const mode of ['stale','conflict','foreign']){

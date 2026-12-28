@@ -1229,6 +1229,10 @@ async function runMigrations({ strict = false } = {}) {
                 id: '057_session_signature_evidence',
                 up: async () => require('./sessionSignatureMigration').migrateSessionSignature(pool),
             },
+            {
+                id: '058_user_directory_sign_in',
+                up: async () => require('./userDirectoryMigration').migrateUserDirectory(pool),
+            },
         ];
 
         for (const migration of migrations) {

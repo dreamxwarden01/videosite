@@ -13,7 +13,7 @@ const { unavailable: sessionPolicyUnavailable } = require('../lib/sessionSignatu
 const { createSession, deleteSession, deleteSessionsBySsoSid, getSessionMaxDays, getSession, isSessionValid, stampSessionStepup } = require('../config/session');
 const { STEPUP_METHODS, STEPUP_PRECHECK_BUFFER_MS, STEPUP_WINDOW_MS, stepupState, scenarioPolicy, stepupMethodsForLevel, windowSecondsFor } = require('../middleware/stepup');
 const { SESSION_COOKIE, getClientIp } = require('../middleware/auth');
-const { findOrCreateBySub } = require('../services/userService');
+const { findOrCreateBySub, recordSignIn } = require('../services/userService');
 
 const FLOW_COOKIE = 'oidc_flow';
 // Dockerfile sets NODE_ENV=production and the site is HTTPS (Caddy), so cookies
@@ -397,6 +397,16 @@ router.get('/auth/callback', async (req, res) => {
       const maxDays = await getSessionMaxDays();
       const capMs = Math.min(Date.now() + maxDays * 24 * 60 * 60 * 1000, ssoExpMs ?? Infinity);
       cookieOpts = { ...baseCookie, expires: new Date(capMs) };
+    }
+    // A verified profile, a grant and even a newly created session can
+    // precede a failed callback. Record completion only at cookie issuance.
+    if (!user.has_signed_in) {
+      try {
+        await recordSignIn(user.user_id, sessionId);
+      } catch {
+        await deleteSession(sessionId);
+        throw sessionPolicyUnavailable();
+      }
     }
     res.cookie(SESSION_COOKIE, sessionId, cookieOpts);
 

@@ -155,6 +155,7 @@ function serverFixture(options = {}) {
         './lib/installToken': { clearInstallToken: noOp, ensureInstallToken: () => 'synthetic', TOKEN_FILE: 'synthetic' },
         './middleware/auth': { loadUser: noOp },
         './db/migrations': { runMigrations: async () => {} },
+        './db/userDirectoryMigration': { reconcileUserDirectory: async () => options.directory?.promise },
         './services/redis': { async connect() { events.push('connect'); await options.connect?.promise; },
             async quit() { events.push('quit'); await options.quit?.promise; } },
         './services/cache/permissionCache': { invalidateAllRoles: async () => {} },
@@ -169,7 +170,7 @@ function serverFixture(options = {}) {
         './services/workerAuthService': { cleanupExpiredWorkerSessions: async () => 0 },
         './services/processingService': { resetStaleTasks: noOp, resetExpiredPendingTasks: noOp },
         './services/uploadSessionService': { resetStaleUploads: async () => {} },
-        './config/database': { async closePool() { events.push('db-close'); await options.db?.promise; } },
+        './config/database': { getPool: noOp, async closePool() { events.push('db-close'); await options.db?.promise; } },
     };
     const routeNames = ['install', 'auth', 'backchannel', 'api/app', 'api/pages', 'api/admin', 'api/upload',
         'api/videos', 'api/worker', 'api/mfa-admin', 'api/materials', 'api/sso'];
@@ -180,6 +181,22 @@ function serverFixture(options = {}) {
             on(name, callback) { signals[name] = callback; }, exit(code) { exits.push(code); } } });
     return { timers, backgroundTasks, events, exits, signals, listen: () => listening(), server: realServer, admit, lifecycle };
 }
+
+test('legacy boot refuses health and business traffic until 058 is ready and exits if validation fails', async () => {
+    const directory = deferred(), f = serverFixture({ directory });
+    f.listen(); await turn();
+    for (const url of ['/healthz', '/auth/login', '/api/admin/users']) {
+        let status;
+        f.admit({ url }, { set() {}, status(code) { status = code; return this; }, json() {} },
+            () => assert.fail('request admitted during migration'));
+        assert.equal(status, 503);
+    }
+    directory.reject(new Error('directory unavailable'));
+    await turn();
+    assert.deepEqual(f.exits, [1]);
+    assert.equal(f.events.includes('connect'), false);
+    assert.equal(f.events.includes('sso-start'), false);
+});
 
 test('real server waits HTTP, active jobs and final flush before Redis/database close; repeated signal is inert', async () => {
     const request = deferred(), work = deferred(), flush = deferred(), db = deferred();

@@ -16,12 +16,22 @@ const app = express();
 app.use((req, res, next) => { if (!migrationAdmission.handle(req, res)) next(); });
 let shuttingDown = false;
 let startupFailed = false;
+let directoryReady = false;
 
 // Reject requests on existing keep-alive connections before any body/auth work.
 app.use((_req, res, next) => {
     if (!shuttingDown) return next();
     res.set({ Connection: 'close', 'Cache-Control': 'no-store' });
     return res.status(503).json({ error: 'service_stopping' });
+});
+
+// The listener opens before initialize() completes. Keep the directory
+// handshake available, but never admit traffic or report healthy on an
+// installed site until required database checks have passed.
+app.use((req, res, next) => {
+    if (directoryReady || req.url.startsWith('/pq-directory/')) return next();
+    res.set({ 'Cache-Control': 'no-store', 'Retry-After': '5' });
+    return res.status(503).json({ error: 'service_starting' });
 });
 
 // PQ directory and local health stay ahead of setup, parsers and session work.
@@ -352,6 +362,7 @@ async function initialize() {
         console.log('VideoSite — FIRST-RUN INSTALL');
         console.log(`  open:  /install?token=${token}`);
         console.log(`  token: ${TOKEN_FILE}`);
+        directoryReady = true; // The installation gate still protects business routes.
         return; // no migrations, no Redis, no pumps — there's nothing configured yet
     }
     // Installed: no installer, so no lock. Drops a token left behind by a run
@@ -367,12 +378,17 @@ async function initialize() {
             if (shuttingDown || pqBootstrap.required) throw err;
             console.error('Failed to run migrations:', safeError(err));
         }
+        // Outside the legacy migration catch. A rollback can leave an
+        // applied 058 receipt and new, unprocessed evidence in the same DB.
+        await require('./db/userDirectoryMigration').reconcileUserDirectory(require('./config/database').getPool());
         if (require('./lib/ssoProtocolPolicy').BACKCHANNEL_PROTOCOL === 2) {
             await require('./db/ssoEventV2Migration').assertSsoEventV2Ready(require('./config/database').getPool());
         }
     }
 
     if (shuttingDown) return;
+
+    directoryReady = true;
 
     // Connect Redis (required when installed). Fail loud and exit if unreachable —
     // a half-working cache is harder to debug than a clear startup failure.
