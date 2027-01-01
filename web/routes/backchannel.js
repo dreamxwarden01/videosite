@@ -68,6 +68,12 @@ router.post('/backchannel/events', eventFormParser(), async (req, res) => {
             || typeof ev.payload?.sub !== 'string' || !roleProtocol.UUID.test(ev.payload.sub))) {
             return res.status(400).json({ error: 'invalid_logout_event' });
         }
+        if (ev.type === 'account.identity_change') {
+            try {
+                if (!roleProtocol.UUID.test(ev.id)) throw new Error('invalid_event_id');
+                roleProtocol.identitySnapshot(ev.payload);
+            } catch { return res.status(400).json({ error: 'invalid_identity_event' }); }
+        }
         if (ev.type === 'account.roles_change') {
             try {
                 roleProtocol.observation(ev.payload);
@@ -108,6 +114,8 @@ router.post('/backchannel/events', eventFormParser(), async (req, res) => {
                     const { setSetting } = require('../services/tokenService');
                     await setSetting('sso_org_name', p.site_name.trim());
                 }
+            } else if (type === 'account.identity_change') {
+                await require('../services/identityService').applyIdentity(ev.payload);
             } else if (type === 'account.profile_change') {
                 // Profile picture changed at the SSO: mirror the file name,
                 // prefetch the bytes, drop the old local copy.
@@ -124,7 +132,7 @@ router.post('/backchannel/events', eventFormParser(), async (req, res) => {
             }
             if (redis) await redis.set(completed, '1', 'EX', SEEN_TTL);
         } catch (err) {
-            console.error(`sso events: ${type} failed:`, err.message);
+            console.error('sso_event_processing_failed');
             return res.status(500).json({ error: 'server_error' });
         }
     }

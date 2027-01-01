@@ -7,6 +7,7 @@ const fs = require('fs/promises');
 const path = require('path');
 const { getPool, idBuf } = require('../config/database');
 const userCache = require('./cache/userCache');
+const { transaction } = require('../lib/sqlTransaction');
 
 const AVATAR_DIR = process.env.AVATAR_DIR || '/app/data/avatars';
 const FILE_RE = /^[0-9a-f-]{36}-[0-9a-f]{16}\.webp$/;
@@ -30,26 +31,12 @@ async function removeLocal(file) {
     await fs.unlink(path.join(AVATAR_DIR, file)).catch(() => {});
 }
 
-// Apply a new avatar file name for a user (dash-less hex id): update the row,
-// purge the user-meta cache, prefetch the bytes, drop the old local copy.
-// No-ops when the name is unchanged. `file` null clears the picture.
+// Legacy logins and avatar-only events carry no ordering information. Once
+// a versioned snapshot exists they can no longer change the avatar.
 async function applyAvatar(hexId, file) {
-    const pool = getPool();
-    const [rows] = await pool.execute(
-        'SELECT sso_avatar FROM users WHERE user_id = ?',
-        [idBuf(hexId)]
-    );
-    if (!rows.length) return false;
-    const old = rows[0].sso_avatar;
-    if (old === file) return true;
-    if (file != null && !FILE_RE.test(file)) return false;
-    await pool.execute(
-        'UPDATE users SET sso_avatar = ? WHERE user_id = ?',
-        [file, idBuf(hexId)]
-    );
-    await userCache.invalidate(hexId);
-    if (old) await removeLocal(old);
-    if (file) readOrFetch(file).catch(() => {});
+    const plan = await transaction(getPool(), db => stageAvatar(hexId, file, db));
+    if (!plan) return false;
+    await finishAvatar(plan);
     return true;
 }
 
@@ -58,7 +45,7 @@ async function applyAvatar(hexId, file) {
 async function stageAvatar(hexId, file, connection) {
     if (!connection) throw new Error('event_transaction_required');
     if (file !== null && !FILE_RE.test(file)) throw new Error('invalid_avatar');
-    const [[row]] = await connection.execute('SELECT sso_avatar FROM users WHERE user_id = ? FOR UPDATE', [idBuf(hexId)]);
+    const [[row]] = await connection.execute('SELECT sso_avatar FROM users WHERE user_id = ? AND profile_revision IS NULL FOR UPDATE', [idBuf(hexId)]);
     if (!row) return null;
     if (row.sso_avatar !== file) await connection.execute('UPDATE users SET sso_avatar = ? WHERE user_id = ?', [file, idBuf(hexId)]);
     return { userId: hexId, old: row.sso_avatar || null, file };

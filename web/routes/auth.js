@@ -346,10 +346,9 @@ router.get('/auth/callback', async (req, res) => {
     const authority = await authorityService.applyLogin(claims);
     user.role_id = authority.role_id;
 
-    // Profile picture claim: apply like an event report (update + prefetch)
-    // when the file name differs from the mirrored one. Absent claim = no
-    // picture -> clears a stale mirror.
-    {
+    // A versioned login updates profile and picture atomically. Retain the
+    // old no-picture behavior only for unversioned tokens and legacy rows.
+    if (claims.profile_revision === undefined && user.profile_revision == null) {
       const pic = typeof claims.picture === 'string' ? claims.picture : null;
       if ((user.sso_avatar ?? null) !== pic) {
         const { applyAvatar } = require('../services/avatarService');

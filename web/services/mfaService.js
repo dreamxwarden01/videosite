@@ -8,6 +8,7 @@ const {
     verifyAuthenticationResponse
 } = require('@simplewebauthn/server');
 const { getPool } = require('../config/database');
+const { visibleProfile } = require('./userDirectory');
 
 // otplib v13+ uses top-level functions: generateSecret, generateSync, verifySync, generateURI
 
@@ -258,6 +259,17 @@ function decryptTotpSecret(encrypted) {
 const MAX_AUTHENTICATORS = 5;
 const MAX_PASSKEYS = 10;
 
+// Legacy local MFA labels must not reveal an internal identity or depend on
+// the optional username. Current deployments delegate enrollment to SSO.
+async function accountLabel(pool, userId) {
+    const [[user]] = await pool.execute(
+        'SELECT user_id, username, display_name FROM users WHERE user_id = ?', [userId]
+    );
+    if (!user) throw new Error('User not found');
+    const profile = visibleProfile(user);
+    return profile.username || profile.display_name || 'Account';
+}
+
 async function generateTotpSetup(userId, label) {
     const pool = getPool();
 
@@ -273,13 +285,7 @@ async function generateTotpSetup(userId, label) {
     const secret = otplib.generateSecret();
     const siteName = await getSetting('site_name', 'VideoSite');
 
-    // Get username for the otpauth URI
-    const [[user]] = await pool.execute(
-        'SELECT username FROM users WHERE user_id = ?',
-        [userId]
-    );
-    const accountName = user ? user.username : String(userId);
-
+    const accountName = await accountLabel(pool, userId);
     const otpauthUri = otplib.generateURI({ label: accountName, issuer: siteName, secret, strategy: 'totp' });
     const qrDataUrl = await QRCode.toDataURL(otpauthUri);
 
@@ -415,14 +421,7 @@ async function generatePasskeyRegOptions(userId, challengeId) {
         return { error: `Maximum of ${MAX_PASSKEYS} passkeys allowed` };
     }
 
-    // Get user info
-    const [[user]] = await pool.execute(
-        'SELECT username FROM users WHERE user_id = ?',
-        [userId]
-    );
-    if (!user) {
-        throw new Error('User not found');
-    }
+    const accountName = await accountLabel(pool, userId);
 
     // Get existing passkeys to exclude
     const [existingPasskeys] = await pool.execute(
@@ -439,7 +438,7 @@ async function generatePasskeyRegOptions(userId, challengeId) {
         rpName: config.rpName,
         rpID: config.rpID,
         userID: new TextEncoder().encode(String(userId)),
-        userName: user.username,
+        userName: accountName,
         excludeCredentials,
         authenticatorSelection: {
             // 'required' (not 'preferred') so every new passkey is a

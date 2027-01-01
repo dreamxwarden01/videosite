@@ -11,6 +11,7 @@ import Avatar from '../../components/Avatar';
 import useStepupGuard from '../../hooks/useStepupGuard';
 import StepUpBlock from '../../components/StepUpBlock';
 import UserAccessStatus from '../../components/UserAccessStatus';
+import { profileName } from '../../utils/profileName';
 
 // 'admin:'-prefixed flat keys, matching CoursesPage's page/sort memory.
 const PAGE_KEY = 'admin:users:page';
@@ -179,18 +180,24 @@ export default function UsersPage() {
           users.map(u => {
             const editable = u.permission_level > user.permission_level; // STRICTLY lower priv
             const me = u.user_id === user.user_id;
+            // Use an existing detail only where the user can already see it.
+            const emailHint = !u.username && editable && user.permissions?.changeUser && u.email;
             return (
               <div
                 key={u.user_id}
                 className={'vs-cv-row' + (editable ? ' clk' : '')}
                 onClick={editable ? () => navigate(`/admin/users/${u.user_id}/edit`) : undefined}
               >
-                <Avatar user={u} name={u.display_name || u.username} className="vs-cv-av" />
+                <Avatar user={u} name={profileName(u)} className="vs-cv-av" />
                 <div className="vs-cv-rmn">
-                  <p className="vs-cv-rt">{u.display_name || u.username}{me && <span className="vs-you">you</span>}</p>
+                  <p className="vs-cv-rt">{profileName(u)}{me && <span className="vs-you">you</span>}</p>
                   <p className="vs-cv-rs vs-user-summary">
-                    <span className="vs-user-handle">{u.username}</span>
-                    <span className="vs-cv-dot">·</span>
+                    {(u.username || emailHint) && <>
+                      {u.username
+                        ? <span className="vs-user-handle">{u.username}</span>
+                        : <span className="vs-user-email">{emailHint}</span>}
+                      <span className="vs-cv-dot">·</span>
+                    </>}
                     <span>{u.role_name || 'no role'}</span>
                   </p>
                 </div>

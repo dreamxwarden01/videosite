@@ -71,6 +71,7 @@ test('Video v2 durable receipts and domain effects on real SQL/Redis', { skip: !
         await require('../db/ssoSessionMigration').migrateSsoSessions(pool);
         await require('../db/sessionSignatureMigration').migrateSessionSignature(pool);
         await require('../db/userDirectoryMigration').migrateUserDirectory(pool);
+        await require('../db/userDirectoryMigration').migrateIdentitySnapshots(pool);
         await require('../db/ssoEventV2Migration').migrateSsoEventV2(pool);
         await require('../db/ssoEventV2Migration').migrateSsoEventV2(pool);
         await pool.execute("INSERT INTO roles VALUES(0,'Root',0,1),(2,'Member',10,1)");
@@ -219,6 +220,72 @@ test('Video v2 durable receipts and domain effects on real SQL/Redis', { skip: !
             await productionInbox().process(binding([e]));
             assert.equal((await pool.execute('SELECT sso_avatar FROM users WHERE user_id=?', [Buffer.from(uid, 'hex')]))[0][0].sso_avatar, newer);
             assert.equal((await receipt(e.id)).state, 'completed');
+        });
+        await t.test('v2 identity receipts share the profile transaction, retry cache effects and fence old avatar writes', async () => {
+            const { sub, userId } = await addUser(), id = Buffer.from(userId,'hex');
+            const inbox = productionInbox(), cache = require('../services/cache/userCache');
+            const prior = sub + '-1111111111111111.webp', current = sub + '-2222222222222222.webp';
+            await pool.execute('UPDATE users SET has_signed_in=1,sso_avatar=? WHERE user_id=?', [prior, id]);
+            const notice = (profile_revision, profile) => makeEvent('account.identity_change', { sub, profile_revision, profile });
+            const first = notice('9007199254740994', { name:'First', picture:null, preferred_username:'early' });
+            const next = notice('9007199254740995', { name:'Latest', picture:current, preferred_username:'latest' });
+            const state = async () => (await pool.execute('SELECT display_name,username,sso_avatar,CAST(profile_revision AS CHAR) AS rev,has_signed_in,role_id FROM users WHERE user_id=?', [id]))[0][0];
+            const avatar = require('../lib/oidc'), seen = [];
+            avatar.fetchInternalAvatar = async file => { seen.push(file); return null; };
+            const original = cache.invalidate;
+            try {
+                const invalid = notice('9007199254740996', { name:'Partial' });
+                await assert.rejects(inbox.process(binding([first, invalid])), { code:'invalid_event' });
+                assert.equal(await receipt(first.id), undefined);
+                await cache.getUserMeta(userId);
+                cache.invalidate = async () => { throw Error('synthetic_cache_failure'); };
+                await assert.rejects(inbox.process(binding([first])), /synthetic_cache_failure/);
+                assert.equal((await receipt(first.id)).state, 'effects_pending');
+                assert.equal((await state()).username, 'early');
+                cache.invalidate = original;
+                await inbox.process(binding([next]));
+                await inbox.process(binding([first, next]));
+                await inbox.process(binding([makeEvent('account.profile_change', { sub, avatar:prior })]));
+                await inbox.process(binding([notice('9007199254740993', { name:'Stale', picture:prior })]));
+                await assert.rejects(inbox.process(binding([{ ...next, payload:first.payload }])), { code:'event_conflict' });
+                assert.equal((await receipt(first.id)).state, 'completed');
+                assert.deepEqual(await state(), { username:'latest', display_name:'Latest', sso_avatar:current,
+                    rev:'9007199254740995', has_signed_in:1, role_id:2 });
+                assert.equal((await cache.getUserMeta(userId)).username, 'latest');
+                assert.equal((await pool.execute('SELECT 1 FROM sso_role_authority WHERE subject_id=?', [sub]))[0].length, 0);
+                assert.equal((await pool.execute('SELECT 1 FROM sessions WHERE user_id=?', [id]))[0].length, 0);
+                for (let n=0; n<100 && seen.length===0; n++) await new Promise(resolve => setTimeout(resolve, 5));
+                assert.deepEqual(seen, [current]);
+            } finally {
+                cache.invalidate = original;
+                // The fixture owns this process. Detached avatar reads must
+                // never fall through to a real transport, even after failure.
+                avatar.fetchInternalAvatar = async () => null;
+            }
+        });
+        await t.test('v2 role and identity events share profile order and do not revive a revoked membership', async () => {
+            const sub = crypto.randomUUID(), id = Buffer.from(sub.replaceAll('-',''), 'hex'), epoch = crypto.randomUUID();
+            const inbox = productionInbox(), profile = {name:'Granted',picture:null};
+            const notify = (name, rev) => makeEvent('account.identity_change', { sub, profile_revision:rev, profile:{name,picture:null} });
+            const grant = (rev, profile_revision, name) => makeEvent('account.roles_change', {sub, role_id:2, account_status:'active',
+                authority_epoch:epoch, authority_revision:rev, profile_revision, profile:{ ...profile, name }});
+            const read = async () => (await pool.execute('SELECT display_name,has_signed_in FROM users WHERE user_id=?', [id]))[0][0];
+            await inbox.process(binding([notify('No user', '1')]));
+            assert.equal(await read(), undefined);
+            await inbox.process(binding([grant('1','2','Granted'), notify('Updated', '4'), grant('2','3','Old')]));
+            assert.deepEqual(await read(), { display_name:'Updated', has_signed_in:0 });
+            await inbox.process(binding([grant('3','5','New grant')]));
+            assert.equal((await read()).display_name, 'New grant');
+            const revoke = makeEvent('account.roles_change', {sub, role_id:null, account_status:'active',
+                authority_epoch:epoch, authority_revision:'4'});
+            await inbox.process(binding([revoke, notify('Hidden', '6')]));
+            assert.deepEqual(await read(), { display_name:'New grant', has_signed_in:0 });
+            await pool.execute('UPDATE users SET has_signed_in=1 WHERE user_id=?', [id]);
+            const denied = await require('../services/ssoRoleAuthority').service().read(sub);
+            assert.equal(denied.blocked, 1);
+            await inbox.process(binding([notify('Former user','7')]));
+            assert.deepEqual(await read(), { display_name:'Former user', has_signed_in:1 });
+            assert.deepEqual(await require('../services/ssoRoleAuthority').service().read(sub), denied);
         });
         await t.test('actual role SQL inbox and generic receipt commit together and epoch conflict remains retryable', async () => {
             const sub = crypto.randomUUID(), uid = sub.replace(/-/g, ''), epoch = crypto.randomUUID();

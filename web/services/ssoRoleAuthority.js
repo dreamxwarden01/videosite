@@ -30,7 +30,7 @@ function createAuthorityService({ pool, updateUser, invalidateUser, deleteUserSe
     async function apply(input, { eventId = null, fence = undefined, eventPayload = null, source = 'event', connection = null, strictEventIdentity = false, identityConflict = false } = {}) {
         const incoming = observation(input, source);
         if (eventId !== null && (typeof eventId !== 'string' || !UUID.test(eventId))) throw new Error('invalid_event_id');
-        let observationGeneration = null;
+        let observationGeneration = null, identity = null;
         const work = async db => {
             await db.execute(`INSERT INTO sso_role_authority(subject_id) VALUES(?)
                 ON DUPLICATE KEY UPDATE subject_id=VALUES(subject_id)`, [incoming.sub]);
@@ -88,11 +88,14 @@ function createAuthorityService({ pool, updateUser, invalidateUser, deleteUserSe
             // A current grant can seed the directory before first login. A
             // previous denial may still hold access pending a current pull;
             // creating the row neither clears that hold nor creates a session.
-            // Delayed grants never overwrite an existing profile.
+            // Unversioned grants only seed. Versioned profiles have their own order.
             let provisioned = false;
             if (incoming.profile !== undefined && !conflict && known && !explicitAccountDenial) {
                 if (typeof createUser !== 'function') throw new Error('user_provisioning_unavailable');
                 provisioned = (await createUser(incoming.sub, incoming.profile, incoming.roleId, { connection: db })).created;
+                if (incoming.profileRevision !== undefined) {
+                    identity = await require('./identityService').stageIdentity(incoming, db);
+                }
             }
             if (decision === 'same' && !authoritative && !explicitAccountDenial && (known || incoming.roleId === null || (row.blocked && row.refresh_pending))) {
                 if (row.blocked && row.refresh_pending) return 'conflict';
@@ -135,8 +138,13 @@ function createAuthorityService({ pool, updateUser, invalidateUser, deleteUserSe
         const outcome = connection ? await work(connection) : await transaction(pool, work);
         // The v2 inbox commits its receipt/effect plan with these domain writes;
         // it invokes completeEffects after that commit on its completion tx.
-        if (!connection) await completeEffects(incoming.sub);
-        return { outcome, observationGeneration, state: await read(incoming.sub, connection) };
+        if (!connection) {
+            await completeEffects(incoming.sub);
+            if (identity || (outcome === 'duplicate' && incoming.profileRevision !== undefined)) {
+                await require('./identityService').finishIdentity(identity || { userId: hex(incoming.sub) });
+            }
+        }
+        return { outcome, observationGeneration, state: await read(incoming.sub, connection), identity };
     }
     async function processEvent(event) {
         return apply(event.payload, { eventId: event.id, eventPayload: event.payload });

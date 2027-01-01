@@ -81,10 +81,12 @@ console.log('\ndb baseline guard\n');
 
 // THE HAPPY PATH. Adding a migration touches migrations.js and nothing else.
 {
+    const before = withDb(() => {});
     const r = withDb(appendMigration('050_add_nickname'));
     check('append a migration, touch nothing else → OK', r.ok, r.errors);
     check('  ...and it is left to run on a fresh install',
-        r.migrationIds.length === r.applied.length + 1,
+        r.migrationIds.length === before.migrationIds.length + 1 && r.applied.length === before.applied.length
+            && r.migrationIds.at(-1) === '050_add_nickname' && !r.applied.includes('050_add_nickname'),
         { defined: r.migrationIds.length, baked: r.applied.length });
 }
 

@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { useSite } from '../context/SiteContext';
 import Avatar from './Avatar';
+import { profileName } from '../utils/profileName';
 
 // The account-portal-style top bar: brand (mark + site name) on the left,
 // avatar dropdown on the right. Navigation lives entirely in the sidebar now,
@@ -37,7 +38,7 @@ export default function Header({ onBrand }) {
     } catch { /* sessionStorage unavailable — nothing to clear */ }
   };
 
-  const name = user?.display_name || user?.username || '';
+  const name = profileName(user);
 
   return (
     <header className="vs-topbar">

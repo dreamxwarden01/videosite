@@ -7,6 +7,7 @@ import { MfaSetupRequiredModal } from './MfaPageGuard';
 import Avatar from './Avatar';
 import TimeAgo from './TimeAgo';
 import { fmtWatch, fmtClock } from '../utils/timeFormat';
+import { filterStudents, profileName } from '../utils/profileName';
 
 const CloseIcon = () => <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M18 6 6 18" /><path d="m6 6 12 12" /></svg>;
 const BackIcon = () => <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="m15 18-6-6 6-6" /></svg>;
@@ -77,13 +78,7 @@ export default function PlaybackStatsModal({ courseId, courseCode, courseName, c
   };
 
   const students = data?.students || [];
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return students;
-    return students.filter((s) =>
-      (s.display_name || '').toLowerCase().includes(q) ||
-      (s.username || '').toLowerCase().includes(q));
-  }, [students, query]);
+  const filtered = useMemo(() => filterStudents(students, query), [students, query]);
 
   const selected = students.find((s) => s.user_id === selectedId) || null;
 
@@ -122,10 +117,10 @@ export default function PlaybackStatsModal({ courseId, courseCode, courseName, c
                 ) : (
                   filtered.map((s) => (
                     <button type="button" key={s.user_id} className={'vs-ps-srow' + (s.user_id === selectedId ? ' on' : '')} onClick={() => pickStudent(s.user_id)}>
-                      <Avatar user={s} name={s.display_name || s.username} className="vs-cv-av" />
+                      <Avatar user={s} name={profileName(s)} className="vs-cv-av" />
                       <div className="vs-ps-sinfo">
-                        <div className="vs-ps-sname">{s.display_name || s.username}</div>
-                        <div className="vs-ps-suser">@{s.username}</div>
+                        <div className="vs-ps-sname">{profileName(s)}</div>
+                        {s.username && <div className="vs-ps-suser">@{s.username}</div>}
                       </div>
                       <div className="vs-ps-stot">{fmtWatch(s.total_watch_seconds)}</div>
                     </button>
@@ -180,13 +175,13 @@ export default function PlaybackStatsModal({ courseId, courseCode, courseName, c
                 <>
                   <button type="button" className="vs-ps-backrow" onClick={backToOverall}>
                     <BackIcon />
-                    <Avatar user={selected} name={selected?.display_name || selected?.username} className="vs-cv-av vs-ps-backav" />
+                    <Avatar user={selected} name={profileName(selected)} className="vs-cv-av vs-ps-backav" />
                     <div className="vs-ps-sinfo">
                       <div className="vs-ps-sname">
-                        {selected?.display_name || selected?.username}
+                        {profileName(selected)}
                         {selected?.source === 'all-access' && <span className="vs-ps-tag">all-access</span>}
                       </div>
-                      <div className="vs-ps-suser">@{selected?.username}</div>
+                      {selected?.username && <div className="vs-ps-suser">@{selected?.username}</div>}
                     </div>
                   </button>
                   {videosLoading ? (

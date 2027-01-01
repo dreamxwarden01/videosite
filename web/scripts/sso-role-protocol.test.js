@@ -10,10 +10,15 @@ test('profile seeds enforce complete scope groups and subject-owned avatar names
     const profile = { preferred_username:'student', name:'Student', picture:sub+'-0123456789abcdef.webp', email:'student@example.test', email_verified:true };
     const event = { sub, role_id:2, account_status:'active', authority_epoch:epoch, authority_revision:'1', profile };
     assert.deepEqual(p.observation(event).profile, profile);
+    const { preferred_username, ...unnamed } = profile;
+    assert.deepEqual(p.observation({...event,profile:unnamed}).profile, unnamed);
+    assert.deepEqual(p.profileSeed({name:'Student',picture:null},sub), {name:'Student',picture:null});
     assert.equal(p.observation({...event,profile:{...profile,name:'🙂'.repeat(100)}}).profile.name,'🙂'.repeat(100));
     assert.deepEqual(p.profileSeed({},sub),{});
     assert.deepEqual(p.profileSeed({email:null,email_verified:false},sub),{email:null,email_verified:false});
-    for (const value of [null, [], 'profile', {name:'Student'}, {...profile,preferred_username:'x'.repeat(21)},
+    for (const value of [null, [], 'profile', {name:'Student'}, {picture:null}, {preferred_username},
+        {preferred_username,name:'Student'}, {preferred_username,picture:null}, {...profile,preferred_username:null},
+        {...profile,preferred_username:'   '}, {...profile,preferred_username:'x'.repeat(21)},
         {...profile,name:'x'.repeat(101)}, {...profile,picture:epoch+'-0123456789abcdef.webp'},
         {...profile,email:'x'.repeat(255)}, {...profile,email_verified:1}, {...profile,extra:'secret'},
         {...profile,name:'🙂'.repeat(101)}, {...profile,name:'  '}, {...profile,name:'a\u0000b'},
@@ -23,6 +28,45 @@ test('profile seeds enforce complete scope groups and subject-owned avatar names
     for (const patch of [{role_id:null},{account_status:'disabled'},{account_status:undefined},
         {authority_epoch:undefined,authority_revision:undefined}]) assert.throws(() => p.observation({...event,...patch}), /invalid_profile_seed/);
     assert.throws(() => p.observation(event,'login'), /invalid_profile_seed/);
+});
+test('identity snapshots require exact, complete scopes and canonical user and version values', () => {
+    const profile = { name: 'Member', picture: null };
+    const event = { sub, profile_revision: '0', profile };
+    const { validateEvents } = require('../services/ssoEventInboxV2');
+    const validate = payload => validateEvents([{ type: 'account.identity_change', id: epoch, payload }]);
+    for (const value of [profile, { ...profile, preferred_username: 'alice' },
+        { email: null, email_verified: false }, { ...profile, email: 'a@example.test', email_verified: true }]) {
+        validate({ ...event, profile: value });
+        assert.deepEqual(p.identitySnapshot({ ...event, profile: value }), p.loginSnapshot({ sub, profile_revision: '0', ...value, sid: epoch }));
+    }
+    for (const bad of [{ extra: 1 }, { sub: [sub] }, { profile: {} }, { profile: { picture: null } },
+        { profile: { ...profile, email: null } }, { profile: { ...profile, preferred_username: null } },
+        { profile: { ...profile, picture: epoch + '-0123456789abcdef.webp' } },
+        { profile: { ...profile, role_id: 2 } }, { profile: { ...profile, avatar: null } }]) {
+        assert.throws(() => validate({ ...event, ...bad }), { code: 'invalid_event' });
+    }
+    for (const profile_revision of [undefined, null, '01', 0, '-1', '9223372036854775808']) {
+        assert.throws(() => validate({ ...event, profile_revision }), { code: 'invalid_event' });
+        assert.throws(() => p.loginSnapshot({ sub, profile_revision, ...profile }), /invalid_revision/);
+        assert.throws(() => p.observation({ sub, role_id: 2, profile_revision }), /invalid_revision/);
+    }
+    assert.throws(() => p.loginSnapshot({ sub, profile_revision: '1', name: 'Student' }), /invalid_profile_seed/);
+    assert.deepEqual(p.loginSnapshot({ sub, profile_revision: '9223372036854775807' }).profile, {});
+});
+test('directory names hide only exact subject-specific legacy placeholders', () => {
+    const { visibleProfile } = require('../services/userDirectory');
+    const id = sub.replaceAll('-', ''), legacy = 'u_' + id;
+    for (const username of [legacy, legacy + '_1234567890abcd', null, '', '  ']) {
+        const row = visibleProfile({ user_id: Buffer.from(id, 'hex'), username, display_name: username || legacy });
+        assert.equal(row.username, null);
+        assert.equal(row.display_name, '');
+    }
+    for (const username of ['student', 'u_student', 'u_' + epoch.replaceAll('-', ''),
+        legacy + '_0123456789ABCD', legacy + '_0123456789', 'U_' + id]) {
+        const row = visibleProfile({ user_id: id, username, display_name: 'Student' });
+        assert.equal(row.username, username);
+        assert.equal(row.display_name, 'Student');
+    }
 });
 test('null and role zero remain distinct; coercible values are invalid', () => {
     assert.equal(p.roleId(null), null); assert.equal(p.roleId(0), 0);

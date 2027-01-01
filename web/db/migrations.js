@@ -1233,6 +1233,14 @@ async function runMigrations({ strict = false } = {}) {
                 id: '058_user_directory_sign_in',
                 up: async () => require('./userDirectoryMigration').migrateUserDirectory(pool),
             },
+            {
+                id: '059_optional_username',
+                up: async () => require('./userDirectoryMigration').migrateOptionalUsername(pool),
+            },
+            {
+                id: '060_identity_snapshots',
+                up: async () => require('./userDirectoryMigration').migrateIdentitySnapshots(pool),
+            },
         ];
 
         for (const migration of migrations) {

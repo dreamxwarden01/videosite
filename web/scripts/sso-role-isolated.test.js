@@ -16,14 +16,31 @@ test('VideoSite SQL outbox and authority/cache/session integration', { skip: !en
         user: decodeURIComponent(dbUrl.username), password: decodeURIComponent(dbUrl.password), database: dbUrl.pathname.slice(1),
         connectionLimit: 8, supportBigNumbers: true, bigNumberStrings: true });
     const redis = new Redis(redisUrl.toString(), { keyPrefix: 'vs-sso-test:' + crypto.randomUUID() + ':', maxRetriesPerRequest: 1 });
+    const fs = require('node:fs'), path = require('node:path'), os = require('node:os');
+    const avatars = fs.mkdtempSync(path.join(os.tmpdir(), 'video-v1-avatars-'));
+    process.env.AVATAR_DIR = avatars;
     try {
         await redis.ping();
         await pool.execute(`CREATE TABLE roles(role_id INT PRIMARY KEY,role_name VARCHAR(100),permission_level INT,is_system TINYINT)`);
         await pool.execute(`CREATE TABLE site_settings(setting_key VARCHAR(50) PRIMARY KEY,setting_value TEXT)`);
         await pool.execute(`CREATE TABLE users(user_id BINARY(16) PRIMARY KEY,role_id INT,
-            username VARCHAR(50) NULL UNIQUE,display_name VARCHAR(100),email VARCHAR(255) NULL UNIQUE,
+            username VARCHAR(50) NOT NULL UNIQUE,display_name VARCHAR(100),email VARCHAR(255) NULL UNIQUE,
             sso_avatar VARCHAR(80),created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
             updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP)`);
+        await t.test('059 upgrades a non-null unique username without renaming anyone', async () => {
+            const { migrateOptionalUsername } = require('../db/userDirectoryMigration');
+            const id = crypto.randomBytes(16);
+            await pool.execute("INSERT INTO users(user_id,username) VALUES(?,'Old-Name')", [id]);
+            await migrateOptionalUsername(pool);
+            await migrateOptionalUsername(pool);
+            const [[row]] = await pool.execute('SELECT username FROM users WHERE user_id=?', [id]);
+            assert.equal(row.username, 'Old-Name');
+            await assert.rejects(pool.execute("INSERT INTO users(user_id,username) VALUES(?,'Old-Name')", [crypto.randomBytes(16)]),
+                error => error.code === 'ER_DUP_ENTRY');
+            const unnamed = [crypto.randomBytes(16), crypto.randomBytes(16)];
+            await pool.execute('INSERT INTO users(user_id) VALUES(?),(?)', unnamed);
+            await pool.execute('DELETE FROM users WHERE user_id IN (?,?,?)', [id, ...unnamed]);
+        });
         await pool.execute(`CREATE TABLE sessions(session_id VARCHAR(128) PRIMARY KEY,user_id BINARY(16),
             last_sign_in DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),sso_expires_at DATETIME(6) NULL,
             last_seen DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),stepup_at DATETIME NULL)`);
@@ -36,6 +53,7 @@ test('VideoSite SQL outbox and authority/cache/session integration', { skip: !en
         await pool.execute("INSERT INTO site_settings VALUES('registration_default_role','0'),('site_name','Fixture')");
         const dbModule = require('../config/database'); dbModule.getPool = () => pool;
         const redisModule = require('../services/redis'); redisModule.getClient = () => redis;
+        require('../lib/oidc').fetchInternalAvatar = async () => null;
         const users = require('../services/userService');
         const sessions = require('../config/session');
         const { createCatalogStore } = require('../services/ssoCatalogStore');
@@ -479,7 +497,17 @@ test('VideoSite SQL outbox and authority/cache/session integration', { skip: !en
             await assert.rejects(assertUserDirectoryReady(pool), /migration 058/);
             await migrateUserDirectory(pool);
             await pool.execute("INSERT INTO schema_migrations VALUES('058_user_directory_sign_in')");
+            await assert.rejects(assertUserDirectoryReady(pool), /migration 059/);
+            await pool.execute("INSERT INTO schema_migrations VALUES('059_optional_username')");
+            const { migrateIdentitySnapshots } = require('../db/userDirectoryMigration');
+            await assert.rejects(assertUserDirectoryReady(pool), /migration 060/);
+            await pool.execute("INSERT INTO schema_migrations VALUES('060_identity_snapshots')");
+            await assert.rejects(assertUserDirectoryReady(pool), /migration 060/);
+            await assert.rejects(migrateIdentitySnapshots(withoutDdl), /ALTER unavailable/);
+            await migrateIdentitySnapshots(pool);
+            await migrateIdentitySnapshots(pool);
             await assertUserDirectoryReady(pool);
+            assert.equal((await rowFor(sub)).profile_revision, null);
         });
         await t.test('directory migration backfills only prior use and preserves ambiguous legacy rows', async () => {
             const migrate = require('../db/userDirectoryMigration').migrateUserDirectory;
@@ -635,7 +663,7 @@ test('VideoSite SQL outbox and authority/cache/session integration', { skip: !en
             await reader.processEvent(provisionEvent(fresh,'1',{...profile,picture:null,name:'Different Student'}));
             const original=await rowFor(old),created=await rowFor(fresh);
             assert.equal(original.username,profile.preferred_username);assert.equal(original.email,profile.email);
-            assert.equal(created.username,'u_'+fresh.replace(/-/g,''));assert.equal(created.email,null);assert.equal(created.display_name,'Different Student');
+            assert.equal(created.username,null);assert.equal(created.email,null);assert.equal(created.display_name,'Different Student');
             assert.notDeepEqual(created.user_id,original.user_id);
         });
         await t.test('legacy natural and UUID-name collisions cannot strand a seed before a following revocation',async()=>{
@@ -652,8 +680,7 @@ test('VideoSite SQL outbox and authority/cache/session integration', { skip: !en
             // throw here and leave the following revocation unapplied.
             for(const ev of [grant,revoke])await reader.processEvent(ev);
             const created=await rowFor(fresh);
-            assert.match(created.username,new RegExp('^'+fallback+'_[0-9a-f]{14}$'));
-            assert.equal(created.username.length,49);assert.equal(created.email,null);
+            assert.equal(created.username,null);assert.equal(created.email,null);
             assert.equal(created.display_name,'New distinct subject');assert.notDeepEqual(created.user_id,oldNatural.user_id);
             assert.notDeepEqual(created.user_id,oldFallback.user_id);
             assert.equal((await rowFor(naturalOwner)).username,oldNatural.username);assert.equal((await rowFor(naturalOwner)).email,oldNatural.email);
@@ -667,11 +694,308 @@ test('VideoSite SQL outbox and authority/cache/session integration', { skip: !en
             const uid=crypto.randomUUID(),reader=makeProvisioner(),ev=provisionEvent(uid);delete ev.payload.profile;
             await reader.processEvent(ev);assert.equal(await rowFor(uid),undefined);
             await reader.processEvent(provisionEvent(uid,'1',{}));const row=await rowFor(uid);
-            assert.equal(row.username,'u_'+uid.replace(/-/g,''));assert.equal(row.email,null);assert.equal(row.sso_avatar,null);
+            assert.equal(row.username,null);assert.equal(row.display_name,'');assert.equal(row.email,null);assert.equal(row.sso_avatar,null);
             assert.equal(row.role_id,2);assert.equal((await users.getUserById(uid.replace(/-/g,''))).access_status,'active');
             const other=crypto.randomUUID(),profile={...seed(other),preferred_username:'🙂'.repeat(20),name:'🙂'.repeat(100)};
             await reader.processEvent(provisionEvent(other,'1',profile));
             assert.equal((await rowFor(other)).display_name,profile.name);assert.equal((await rowFor(other)).username,profile.preferred_username);
+        });
+        await t.test('username-free grants and login renames preserve identity and release stale mirrors', async () => {
+            const uid = crypto.randomUUID(), hex = uid.replaceAll('-', ''), reader = makeProvisioner();
+            const { preferred_username, ...profile } = seed(uid);
+            profile.name = 'Student ' + uid.slice(0, 8);
+            await reader.processEvent(provisionEvent(uid, '1', profile));
+            const original = await rowFor(uid);
+            assert.equal(original.username, null);
+            assert.equal(original.sso_avatar, profile.picture);
+            assert.equal(original.display_name, profile.name);
+            assert.equal((await users.getUserById(hex)).username, null);
+            for (const term of [profile.name, profile.email]) {
+                const page = await users.listUsers(0, 1, 1, 'ASC', term);
+                assert.equal(Number(page.total), 1);
+                assert.equal(page.users[0].username, null);
+            }
+            assert.equal(Number((await users.listUsers(0, 1, 1, 'ASC', 'u_' + hex)).total), 0);
+            const all = await users.listUsers(0, 1, 50, 'ASC');
+            assert.deepEqual(await users.listUsers(0, 1, 50, 'ASC', '   '), all);
+            await reader.processEvent(provisionEvent(uid, '2', seed(uid)));
+            assert.equal((await rowFor(uid)).username, null, 'a later grant cannot rename a profile');
+            const cache = require('../services/cache/userCache');
+            assert.equal((await cache.getUserMeta(hex)).username, null);
+            await users.findOrCreateBySub({ sub: uid, ...profile, preferred_username });
+            assert.equal((await cache.getUserMeta(hex)).username, preferred_username);
+            await users.findOrCreateBySub({ sub: uid, ...profile });
+            assert.equal((await rowFor(uid)).username, preferred_username);
+            const other = crypto.randomUUID(), jit = await users.findOrCreateBySub({ sub: other, name: 'New login' });
+            assert.equal(jit.username, null);
+            const firstName = { sub: other, preferred_username, email: 'unique-' + other + '@example.test', name: 'Same name' };
+            const warnings = [], warn = console.warn;
+            console.warn = (...args) => warnings.push(args);
+            try {
+                const conflicting = await users.findOrCreateBySub(firstName);
+                assert.equal(conflicting.username, null);
+                assert.equal(conflicting.email, firstName.email);
+                assert.notDeepEqual(conflicting.user_id, original.user_id);
+            } finally { console.warn = warn; }
+            assert.deepEqual(warnings, [['sso_login_profile_username_conflict']]);
+            assert.equal((await rowFor(uid)).username, preferred_username);
+            const renamed = 'new_' + uid.slice(0,8);
+            await users.findOrCreateBySub({ sub: uid, ...profile, preferred_username: renamed });
+            assert.equal((await cache.getUserMeta(hex)).username, renamed);
+            assert.equal((await users.findOrCreateBySub(firstName)).username, preferred_username);
+            assert.equal((await cache.getUserMeta(other.replaceAll('-', ''))).username, preferred_username);
+            // A conflicting rename must preserve *both* real names.
+            const prior = await rowFor(other);
+            assert.equal((await users.findOrCreateBySub({ ...firstName, preferred_username: renamed })).username, preferred_username);
+            assert.deepEqual(await rowFor(other), prior);
+            assert.equal((await rowFor(uid)).username, renamed);
+            assert.deepEqual((await rowFor(uid)).user_id, original.user_id);
+            assert.deepEqual((await rowFor(other)).user_id, jit.user_id);
+            for (const missing of [undefined, null, '', '  ']) {
+                assert.equal((await users.findOrCreateBySub({ sub: uid, preferred_username: missing })).username, renamed);
+            }
+        });
+        await t.test('a delayed login cannot overwrite a concurrent initial username or rename', async () => {
+            for (const original of [null, 'starting']) {
+                const sub = crypto.randomUUID(), base = sub.slice(0, 8);
+                await users.findOrCreateBySub({ sub, preferred_username: original });
+                const execute = pool.execute;
+                let entered, release;
+                const waiting = new Promise(resolve => { entered = resolve; });
+                const resume = new Promise(resolve => { release = resolve; });
+                pool.execute = async function(sql, args) {
+                    if (sql.startsWith('UPDATE users SET username=') && args[0] === base + '_slow') {
+                        entered();
+                        await resume;
+                    }
+                    return execute.call(this, sql, args);
+                };
+                const slow = users.findOrCreateBySub({ sub, preferred_username: base + '_slow' });
+                try {
+                    await Promise.race([waiting, slow.then(() => { throw Error('missing username write'); })]);
+                    await users.findOrCreateBySub({ sub, preferred_username: base + '_fast' });
+                    release();
+                    assert.equal((await slow).username, base + '_fast');
+                    assert.equal((await rowFor(sub)).username, base + '_fast');
+                } finally { release(); pool.execute = execute; await slow.catch(() => {}); }
+            }
+        });
+        await t.test('directory pagination and both pickers rank visible labels with unnamed users last', async () => {
+            const tag = 'rank-' + crypto.randomUUID(), roster = require('../services/enrollmentService');
+            const own = crypto.randomBytes(16), hidden = 'u_' + own.toString('hex');
+            const foreign = 'u_' + crypto.randomBytes(16).toString('hex');
+            const entries = [
+                [crypto.randomBytes(16), 'Zed', 'Alpha'],
+                [crypto.randomBytes(16), 'Beta', ''],
+                [crypto.randomBytes(16), null, 'Beta'],
+                [crypto.randomBytes(16), 'Charlie', '  '+String.fromCharCode(9)],
+                [crypto.randomBytes(16), foreign, null],
+                [crypto.randomBytes(16), null, null],
+                [crypto.randomBytes(16), '', ''],
+                [own, hidden, hidden],
+            ];
+            for (const [index, [id, username, name]] of entries.entries()) {
+                await pool.execute('INSERT INTO users(user_id,role_id,username,display_name,email,has_signed_in) VALUES(?,2,?,?,?,1)',
+                    [id, username, name, tag + index + '@example.test']);
+            }
+            const ids = entries.map(([id]) => id.toString('hex'));
+            const named = [ids[0], ...ids.slice(1, 3).sort(), ids[3], ids[4]], empty = ids.slice(5).sort();
+            const asc = [...named, ...empty];
+            for (const [direction, expected] of [['ASC', asc], ['DESC', [...named.reverse(), ...empty.reverse()]]]) {
+                const result = [];
+                for (let page = 1; page <= 4; page++) {
+                    const list = await users.listUsers(0, page, 2, direction, tag);
+                    assert.equal(Number(list.total), entries.length);
+                    result.push(...list.users.map(row => row.user_id.toString('hex')));
+                }
+                assert.deepEqual(result, expected);
+            }
+            for (const list of [await roster.getEnrollableStudents(0), await roster.getAllUsersWithEnrollment(7,0)]) {
+                assert.deepEqual(list.map(row => row.user_id.toString('hex')).filter(id => ids.includes(id)), asc);
+                assert.ok(list.every(row => !Object.hasOwn(row, 'email')));
+            }
+            assert.equal(Number((await users.listUsers(0,1,1,'ASC', hidden)).total), 0);
+            assert.equal((await users.listUsers(0,1,1,'ASC', foreign)).users[0].username, foreign);
+        });
+        await t.test('legacy mirrors stay private across directory search, enrollment, Redis and login', async () => {
+            const cache = require('../services/cache/userCache'), enrollment = require('../services/enrollmentService');
+            for (const suffix of ['', '_0123456789abcd']) {
+                const uid = crypto.randomUUID(), hex = uid.replaceAll('-', ''), id = Buffer.from(hex, 'hex');
+                const legacy = 'u_' + hex, username = legacy + suffix;
+                await pool.execute('INSERT INTO users(user_id,role_id,username,display_name,has_signed_in) VALUES(?,2,?,?,1)',
+                    [id, username, username]);
+                await redis.set('user:meta:' + hex, JSON.stringify({user_id:hex, username, display_name:legacy}));
+                // The sweep fixture alone creates 105 users. Check every page,
+                // including whether ordering loses or duplicates the subject.
+                const listed = [];
+                let page = await users.listUsers(0, 1, 50, 'ASC');
+                const pages = page.totalPages;
+                for (let n = 1; n <= pages; n++) {
+                    if (n > 1) page = await users.listUsers(0, n, 50, 'ASC');
+                    listed.push(...page.users.filter(u => u.user_id.equals(id)));
+                }
+                assert.equal(listed.length, 1);
+                const views = {
+                    cache: await cache.getUserMeta(hex), profile: await users.getUserById(hex), directory: listed[0],
+                    picker: (await enrollment.getEnrollableStudents(0)).find(u => u.user_id.equals(id)),
+                    roster: (await enrollment.getAllUsersWithEnrollment(7,0)).find(u => u.user_id.equals(id)),
+                };
+                for (const [view, row] of Object.entries(views)) {
+                    assert.ok(row, view);
+                    assert.equal(row.username, null, view);
+                    assert.equal(row.display_name, '', view);
+                }
+                for (const term of [username, legacy, hex]) {
+                    assert.equal(Number((await users.listUsers(0, 1, 1, 'ASC', term)).total), 0);
+                }
+                assert.equal((await rowFor(uid)).username, username);
+                const claim = seed(uid).preferred_username;
+                assert.equal((await users.findOrCreateBySub({sub:uid, preferred_username:claim, name:'Student'})).username, claim);
+                assert.equal((await cache.getUserMeta(hex)).username, claim);
+            }
+        });
+        await t.test('v1 identity updates current and former members only, without new grants, sessions or login evidence', async () => {
+            const { applyIdentity } = require('../services/identityService');
+            const { applyAvatar } = require('../services/avatarService');
+            const reader = makeProvisioner(), cache = require('../services/cache/userCache');
+            for (const mode of ['unknown', 'never', 'current', 'former']) {
+                const sub = crypto.randomUUID(), hex = sub.replaceAll('-', ''), id = Buffer.from(hex, 'hex');
+                const profile = { name: 'Current Name', picture: null, preferred_username: 'user_' + sub.slice(0,8),
+                    email: 'new-' + sub + '@example.test', email_verified: true };
+                const event = { sub, profile_revision: '9007199254740993', profile };
+                if (mode !== 'unknown') {
+                    const grant = provisionEvent(sub);
+                    grant.payload.profile_revision = '0';
+                    await reader.processEvent(grant);
+                    if (mode === 'former') {
+                        const sid = 'signed-' + sub;
+                        await pool.execute('INSERT INTO sessions(session_id,user_id) VALUES(?,?)', [sid,id]);
+                        await users.recordSignIn(id, sid);
+                    }
+                    if (mode !== 'current') await reader.processEvent({ id:crypto.randomUUID(),payload:{
+                        sub, role_id:null, authority_epoch:epoch, authority_revision:'2', account_status:'active' } });
+                    assert.equal((await cache.getUserMeta(hex)).display_name, 'Seeded Student');
+                }
+                const before = await rowFor(sub), authority = await reader.read(sub);
+                await applyIdentity(event);
+                await applyIdentity(event);
+                assert.deepEqual(await reader.read(sub), authority);
+                assert.equal((await pool.execute('SELECT 1 FROM sessions WHERE user_id=?', [id]))[0].length, 0);
+                if (mode === 'unknown' || mode === 'never') {
+                    assert.deepEqual(await rowFor(sub), before);
+                    continue;
+                }
+                const row = await rowFor(sub);
+                assert.equal(row.has_signed_in, before.has_signed_in);
+                assert.equal(row.role_id, before.role_id);
+                assert.equal(row.profile_revision, event.profile_revision);
+                assert.equal(row.username, profile.preferred_username);
+                assert.equal(row.email, profile.email);
+                assert.equal(row.sso_avatar, null);
+                assert.equal((await cache.getUserMeta(hex)).display_name, profile.name);
+                assert.ok(!Object.keys(await users.getUserById(hex)).some(key => key.startsWith('profile_')));
+                await applyAvatar(hex, seed(sub).picture);
+                await users.findOrCreateBySub({ sub, ...seed(sub) });
+                await users.findOrCreateBySub({ sub, profile_revision: '9007199254740992', ...seed(sub) });
+                await applyIdentity({ ...event, profile_revision: '9007199254740992', profile: seed(sub) });
+                await applyIdentity({ ...event, profile: seed(sub) });
+                assert.deepEqual(await rowFor(sub), row);
+                if (mode === 'former') assert.equal((await reader.read(sub)).blocked, 1);
+            }
+        });
+        await t.test('a versioned login, a role grant and an identity event share one ordered snapshot', async () => {
+            const { applyIdentity } = require('../services/identityService');
+            const sub = crypto.randomUUID(), reader = makeProvisioner(), hex = sub.replaceAll('-', '');
+            const first = { name: 'Login', picture: null, preferred_username: 'p_' + sub.slice(0,8) };
+            await users.findOrCreateBySub({ sub, profile_revision: '2', ...first });
+            const grant = provisionEvent(sub);
+            grant.payload.profile_revision = '1';
+            await reader.processEvent(grant);
+            assert.equal((await rowFor(sub)).display_name, first.name);
+            const next = provisionEvent(sub, '2', { ...first, name: 'Grant' });
+            next.payload.profile_revision = '3';
+            await reader.processEvent(next);
+            assert.equal((await rowFor(sub)).display_name, 'Grant');
+            const email = 'accepted-' + sub + '@example.test';
+            await applyIdentity({ sub, profile_revision: '3', profile: { email, email_verified: true } });
+            assert.equal((await rowFor(sub)).email, email);
+            const notice = { sub, profile_revision: '4', profile: { name:'Event', picture:null } };
+            const cache = require('../services/cache/userCache'), invalidate = cache.invalidate;
+            cache.invalidate = async () => { throw Error('synthetic_cache_failure'); };
+            try { await assert.rejects(applyIdentity(notice), /synthetic_cache_failure/); }
+            finally { cache.invalidate = invalidate; }
+            await applyIdentity(notice);
+            assert.equal((await cache.getUserMeta(hex)).display_name, 'Event');
+            const row = await rowFor(sub);
+            assert.equal(row.email, email);
+            assert.equal(row.username, first.preferred_username);
+            await users.findOrCreateBySub({ sub, profile_revision: '5', email: null, email_verified: false });
+            const cleared = await rowFor(sub);
+            assert.equal(cleared.email, null);
+            assert.equal(cleared.display_name, 'Event');
+            await applyIdentity({ ...notice, profile: { email, email_verified: true } });
+            assert.deepEqual(await rowFor(sub), cleared);
+        });
+        await t.test('versioned username collision waits for release, then the same verified snapshot can fill the name', async () => {
+            const { applyIdentity } = require('../services/identityService');
+            const a = crypto.randomUUID(), b = crypto.randomUUID(), reader = makeProvisioner();
+            for (const sub of [a,b]) await reader.processEvent(provisionEvent(sub));
+            const original = await rowFor(a), bBefore = await rowFor(b);
+            const profile = { name:'New name', picture:null, preferred_username: original.username };
+            await applyIdentity({ sub:b, profile_revision:'1', profile });
+            assert.deepEqual(await rowFor(a), original);
+            assert.equal((await rowFor(b)).username, bBefore.username);
+            assert.equal((await rowFor(b)).display_name, profile.name);
+            await applyIdentity({ sub:a, profile_revision:'2', profile:{ ...profile, preferred_username:'new_' + a.slice(0,8) } });
+            const retry = await users.findOrCreateBySub({ sub:b, profile_revision:'1', ...profile });
+            assert.equal(retry.username, original.username);
+            assert.deepEqual(retry.user_id, bBefore.user_id);
+            assert.equal((await rowFor(a)).username, 'new_' + a.slice(0,8));
+        });
+        await t.test('a grant racing a notification and a delayed legacy login cannot revert a newer snapshot', async () => {
+            const { applyIdentity } = require('../services/identityService');
+            const reader = makeProvisioner(), sub = crypto.randomUUID(), key = Buffer.from(sub.replaceAll('-', ''), 'hex');
+            await reader.processEvent(provisionEvent(sub));
+            const grant = provisionEvent(sub, '2', { name:'Grant', picture:null });
+            grant.payload.profile_revision = '1';
+            const profile = {name:'Notice', picture:null, preferred_username:'valid_' + sub.slice(0,8),
+                email:'valid-' + sub + '@example.test', email_verified:true};
+            const execute = pool.execute;
+            let entered, release;
+            const waiting = new Promise(resolve => { entered = resolve; });
+            const resume = new Promise(resolve => { release = resolve; });
+            pool.execute = async function(sql,args) {
+                const result = await execute.call(this,sql,args);
+                if (sql === 'SELECT * FROM users WHERE user_id = ?' && args[0].equals(key)) {
+                    entered(); await resume;
+                }
+                return result;
+            };
+            const slow = users.findOrCreateBySub({sub, name:'Delayed', preferred_username:'stale',email:'stale@example.test'});
+            try {
+                await Promise.race([waiting, slow.then(() => { throw Error('missing legacy lookup'); })]);
+                await Promise.all([reader.processEvent(grant), applyIdentity({sub, profile_revision:'2', profile})]);
+                release();
+                const result = await slow;
+                assert.equal(result.username, profile.preferred_username);
+                assert.equal(result.display_name, profile.name);
+                const row = await rowFor(sub);
+                assert.equal(row.email, profile.email);
+                assert.equal(row.username, profile.preferred_username);
+                assert.equal(row.display_name, profile.name);
+                assert.equal(row.profile_revision, '2');
+                assert.equal(row.has_signed_in, 0);
+                assert.equal((await reader.read(sub)).authority_revision, '2');
+            } finally { release(); pool.execute = execute; await slow.catch(() => {}); }
+        });
+        await t.test('manual history query exports one canonical subject per confirmed login and no other fields', async () => {
+            const sql = fs.readFileSync(path.join(__dirname, 'signed-in-subjects.sql'), 'utf8');
+            const [exported] = await pool.query(sql);
+            const [expected] = await pool.execute('SELECT user_id FROM users WHERE has_signed_in=1 ORDER BY user_id');
+            assert.ok(expected.length > 0);
+            assert.deepEqual(exported, expected.map(row => ({
+                sub: row.user_id.toString('hex').replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, '$1-$2-$3-$4-$5'),
+            })));
         });
         await t.test('admin access status distinguishes explicit account states from unconfirmed legacy users',async()=>{
             const uid=crypto.randomUUID(),reader=makeProvisioner();await reader.processEvent(provisionEvent(uid));
@@ -736,5 +1060,8 @@ test('VideoSite SQL outbox and authority/cache/session integration', { skip: !en
             const row=await rowFor(uid);assert.equal(row.display_name,'Current collision name');assert.equal(row.email,null);
             assert.deepEqual(await rowFor(old),before);
         });
-    } finally { await pool.end(); await redis.quit(); }
+    } finally {
+        fs.rmSync(avatars, { recursive: true, force: true });
+        await pool.end(); await redis.quit();
+    }
 });

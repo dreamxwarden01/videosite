@@ -263,7 +263,7 @@
         ],
         "responses": {
           "200": {
-            "description": "{user:{user_id,username,display_name,avatar,email,role_id,permissions[],permission_level,org_name,account_portal}} when signed in, or {user:null} when no valid session"
+            "description": "{user:{user_id,username,display_name,avatar,email,role_id,permissions[],permission_level,org_name,account_portal}} when signed in, or {user:null} when no valid session. The username field may be null."
           }
         }
       }
@@ -555,7 +555,7 @@
         ],
         "responses": {
           "200": {
-            "description": "{ profile: { user_id, username, display_name, avatar, maskedEmail, hasEmail, role_name, created_at }, sessions: [...] }"
+            "description": "{ profile: { user_id, username, display_name, avatar, maskedEmail, hasEmail, role_name, created_at }, sessions: [...] }. The username field may be null."
           },
           "401": {
             "description": "Not authenticated (no valid sid session).",

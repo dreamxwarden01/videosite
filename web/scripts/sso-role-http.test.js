@@ -25,8 +25,10 @@ test('event form parser accepts full JWT bound before global parser without rais
 });
 test('the real backchannel route validates every role payload before mixed-batch effects',async()=>{
     const oidc=require('../lib/oidc'),sessions=require('../config/session'),redis=require('../services/redis'),authority=require('../services/ssoRoleAuthority');
-    const original={verify:oidc.verifyEventToken,logout:sessions.revokeSessionsBySsoSid,redis:redis.getClient,authority:authority.service};
-    const sub=crypto.randomUUID();let roles=0,logouts=0;
+    const identity=require('../services/identityService');
+    const original={applyIdentity:identity.applyIdentity,verify:oidc.verifyEventToken,logout:sessions.revokeSessionsBySsoSid,redis:redis.getClient,authority:authority.service};
+    const sub=crypto.randomUUID();let roles=0,logouts=0,profiles=0;
+    identity.applyIdentity=async payload=>{ assert.equal(payload.sub,sub); profiles++; };
     const events=[{id:crypto.randomUUID(),type:'logout',payload:{sub,sid:crypto.randomUUID()}},
         {id:crypto.randomUUID(),type:'account.roles_change',payload:{sub,role_id:0}},
         {id:crypto.randomUUID(),type:'account.roles_change',payload:{sub,role_id:'0'}}];
@@ -44,8 +46,15 @@ test('the real backchannel route validates every role payload before mixed-batch
         assert.equal((await post()).status,400);assert.equal(roles,2);assert.equal(logouts,1);
         events[2].payload.profile={preferred_username:'student',name:'Student',picture:null};
         assert.equal((await post()).status,204);assert.equal(roles,4);assert.equal(logouts,2);
+        events[2].payload.profile={name:'Student',picture:null};
+        assert.equal((await post()).status,204);assert.equal(roles,6);assert.equal(logouts,3);
+        events[2]={id:crypto.randomUUID(),type:'account.identity_change',payload:{sub,profile_revision:'0',profile:{name:'Student'}}};
+        assert.equal((await post()).status,400);assert.equal(roles,6);assert.equal(logouts,3);assert.equal(profiles,0);
+        events[2].payload.profile.picture=null;
+        assert.equal((await post()).status,204);assert.equal(roles,7);assert.equal(logouts,4);assert.equal(profiles,1);
     }finally{
         await new Promise((resolve,reject)=>server.close(error=>error?reject(error):resolve()));
+        identity.applyIdentity=original.applyIdentity;
         oidc.verifyEventToken=original.verify;sessions.revokeSessionsBySsoSid=original.logout;redis.getClient=original.redis;authority.service=original.authority;
         delete require.cache[routePath];
     }

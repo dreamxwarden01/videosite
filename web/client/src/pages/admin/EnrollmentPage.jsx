@@ -8,6 +8,7 @@ import StepUpBlock from '../../components/StepUpBlock';
 import { apiGet, apiPost } from '../../api';
 import Avatar from '../../components/Avatar';
 import VsSaveBar from '../../components/VsSaveBar';
+import { filterStudents, profileName } from '../../utils/profileName';
 
 const SearchIcon = () => <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><circle cx="11" cy="11" r="7" /><path d="m21 21-4.3-4.3" /></svg>;
 const XIcon = () => <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M18 6 6 18" /><path d="m6 6 12 12" /></svg>;
@@ -99,12 +100,7 @@ export default function EnrollmentPage() {
       (c.course_name || '').toLowerCase().includes(aq))
     : availableBase;
 
-  const q = query.trim().toLowerCase();
-  const filteredStudents = q
-    ? students.filter((s) =>
-      (s.display_name || '').toLowerCase().includes(q) ||
-      (s.username || '').toLowerCase().includes(q))
-    : students;
+  const filteredStudents = filterStudents(students, query);
 
   // Switch the selected student. Unsaved staged changes must be confirmed away
   // first; on switch we clear the deltas and re-read the server truth via the
@@ -257,10 +253,10 @@ export default function EnrollmentPage() {
                   className={'vs-enroll-srow' + (s.user_id === selectedId ? ' on' : '')}
                   onClick={() => pickStudent(s.user_id)}
                 >
-                  <Avatar user={s} name={s.display_name || s.username} className="vs-cv-av" />
+                  <Avatar user={s} name={profileName(s)} className="vs-cv-av" />
                   <div className="vs-cv-rmn">
-                    <p className="vs-cv-rt">{s.display_name || s.username}</p>
-                    <p className="vs-cv-rs">@{s.username}</p>
+                    <p className="vs-cv-rt">{profileName(s)}</p>
+                    {s.username && <p className="vs-cv-rs">@{s.username}</p>}
                   </div>
                   <span className="vs-enroll-chev"><ChevronR /></span>
                 </div>
@@ -278,10 +274,10 @@ export default function EnrollmentPage() {
               <>
                 <button type="button" className="vs-enroll-back" onClick={backToList}><ChevronL /> Students</button>
                 <div className="vs-edit-head">
-                  <Avatar user={selectedStudent} name={selectedStudent.display_name || selectedStudent.username} className="vs-pmenu-av" />
+                  <Avatar user={selectedStudent} name={profileName(selectedStudent)} className="vs-pmenu-av" />
                   <div className="vs-edit-idn">
-                    <p className="vs-edit-name">{selectedStudent.display_name || selectedStudent.username}</p>
-                    <p className="vs-edit-sub">@{selectedStudent.username}</p>
+                    <p className="vs-edit-name">{profileName(selectedStudent)}</p>
+                    {selectedStudent.username && <p className="vs-edit-sub">@{selectedStudent.username}</p>}
                   </div>
                   {enrolled && (
                     <div className="vs-enroll-count">

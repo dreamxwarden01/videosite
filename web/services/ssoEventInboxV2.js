@@ -3,7 +3,7 @@ const { canonicalJson, sha256 } = require('../lib/ssoProtocolV2');
 const roleProtocol = require('../lib/ssoRoleProtocol');
 const { transaction: inTransaction } = require('../lib/sqlTransaction');
 const MAX_EFFECT_PLAN_BYTES = 262144;
-const TYPES = new Set(['logout', 'account.roles_change', 'roles.sync_request', 'org.settings', 'account.profile_change']);
+const TYPES = new Set(['logout', 'account.roles_change', 'roles.sync_request', 'org.settings', 'account.profile_change', 'account.identity_change']);
 class EventRejected extends Error {
     constructor(code) { super('Signed event was rejected.'); this.name = 'EventRejected'; this.code = code; }
 }
@@ -21,6 +21,8 @@ function validateEvents(events) {
             } else if (event.type === 'account.roles_change') {
                 roleProtocol.observation(payload);
                 roleProtocol.digest({ type: event.type, payload });
+            } else if (event.type === 'account.identity_change') {
+                roleProtocol.identitySnapshot(payload);
             } else if (event.type === 'account.profile_change') {
                 const sub = roleProtocol.subject(payload.sub);
                 if (payload.avatar !== null && (typeof payload.avatar !== 'string'
@@ -126,6 +128,7 @@ function productionInbox() {
                 try { result = await authority.stageEvent(event, connection); }
                 catch (error) { if (error.code === 'sso_event_identity_conflict') reject('event_conflict'); throw error; }
                 return { kind: 'role', sub: roleProtocol.subject(payload.sub),
+                    ...(result.identity?.avatar ? { avatar: result.identity.avatar } : {}),
                     ...(['conflict', 'epoch'].includes(result.outcome) ? { retry: true } : {}) };
             }
             if (event.type === 'logout') {
@@ -149,6 +152,11 @@ function productionInbox() {
                 await require('./tokenService').setSetting('sso_org_name', name, { connection, invalidate: false });
                 return { kind: 'settings' };
             }
+            if (event.type === 'account.identity_change') {
+                const plan = await require('./identityService').stageIdentity(
+                    roleProtocol.identitySnapshot(payload), connection, { event: true });
+                return plan ? { kind: 'identity', ...plan } : { kind: 'none' };
+            }
             if (event.type === 'account.profile_change') {
                 const plan = await require('./avatarService').stageAvatar(roleProtocol.subject(payload.sub).replace(/-/g, ''), payload.avatar, connection);
                 return plan ? { kind: 'avatar', ...plan } : { kind: 'none' };
@@ -156,7 +164,10 @@ function productionInbox() {
             reject('unsupported_event');
         },
         async effects(plan, connection) {
-            if (plan.kind === 'role') await authority.completeEffects(plan.sub, { connection });
+            if (plan.kind === 'role') {
+                await authority.completeEffects(plan.sub, { connection });
+                if (plan.avatar) await require('./avatarService').finishAvatar(plan.avatar);
+            } else if (plan.kind === 'identity') await require('./identityService').finishIdentity(plan);
             else if (plan.kind === 'logout') {
                 if (!Array.isArray(plan.sessions)) throw new Error('event_effect_plan_unavailable');
                 if (plan.cache_cleanup !== undefined && (plan.cache_cleanup !== 'sql_authority_only' || plan.sessions.length !== 0)) throw new Error('event_effect_plan_unavailable');

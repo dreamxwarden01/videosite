@@ -2,6 +2,7 @@
 // middleware needs on every request (username, display_name, email, role_id)
 // so we can drop the session→users JOIN.
 
+const { visibleProfile } = require('../userDirectory');
 const { getClient } = require('../redis');
 const { getPool, idBuf } = require('../../config/database');
 
@@ -20,11 +21,12 @@ async function loadFromDb(userId) {
 async function getUserMeta(userId) {
     const redis = getClient();
     const cached = await redis.get(key(userId));
-    if (cached) return JSON.parse(cached);
+    if (cached) return visibleProfile(JSON.parse(cached), userId);
 
     const row = await loadFromDb(userId);
     if (!row) return null;
 
+    visibleProfile(row, userId);
     await redis.set(key(userId), JSON.stringify(row), 'EX', TTL);
     return row;
 }

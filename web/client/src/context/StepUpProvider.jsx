@@ -156,7 +156,7 @@ export function StepUpProvider({ children }) {
     return () => document.removeEventListener('keydown', onKey, true);
   }, [modal, errCard]);
 
-  const label = user ? (user.display_name || user.username || user.email || 'your account') : 'your account';
+  const label = user ? (user.display_name || user.username || 'your account') : 'your account';
   const org = (user && user.org_name) || 'Verify your identity';
 
   return (

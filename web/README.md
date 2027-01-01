@@ -27,6 +27,68 @@ stored version so an older response cannot replace newer authorization. Upgrade
 DreamSSO's role-event schema and server before upgrading the relying party, and
 preserve synchronization metadata with database backups.
 
+### Optional SSO usernames
+
+Roll out this Web version before DreamSSO starts sending profiles without
+a username. A role event may contain `name` and `picture` with or without
+`preferred_username`. An omitted profile scope supplies none of these
+three fields. Email claims still require their own scope.
+
+Migration `059_optional_username` makes the existing username column
+nullable and retains its unique index, collation and data. Startup checks
+both the migration receipt and the live column. New usernames that are
+absent or collide with another subject stay NULL. A conflicting rename
+leaves both usernames intact. A new snapshot or login for the original
+holder can release the name. A later matching snapshot or login for
+the other subject can then fill it. Omitted usernames remain unchanged.
+Account identity, access, enrollments and history continue to follow
+`sub`. Public profile fields and directory search omit older fallback
+names derived from the same subject. The UI supplies a generic label
+only when both name fields are absent.
+
+Leave the nullable column and migration receipt in place on rollback.
+An older Web version can still write non-null names, but rejects new
+username-free profile events and can expose its own fallback names.
+Once DreamSSO has begun emitting the new events, keep a compatible Web
+build available for recovery, including for queued retries.
+
+### Signed identity updates
+
+Apply `060_identity_snapshots` on every receiver before the sender enables
+`account.identity_change`. Both backchannel protocols accept a payload of
+exactly `sub`, `profile_revision` and `profile`. The version is a canonical
+nonnegative decimal string through 9223372036854775807. At least one scope
+must be present. The profile scope includes `name`, `picture` (a filename
+belonging to that subject or null) and optionally `preferred_username`.
+The email scope carries `email` and `email_verified` together. An explicit
+null clears the address. The verification flag is part of the scope
+digest and confers no local permission.
+
+Only existing rows with a current grant or a recorded sign-in accept
+standalone notifications. A former member can receive a profile change
+without regaining access. The notification cannot create a user, modify
+roles, record a login or open a session. An unknown subject is ignored.
+Deliver the first provisioning grant before subsequent profile changes.
+
+Grants and verified login tokens can carry the same `profile_revision`.
+All three sources serialize on the subject's row. The nullable revision
+and one digest per scope preserve ordering even across retries. Omitted
+scopes are preserved. At the same version a missing scope may be filled,
+and a matching snapshot may retry a unique-name collision. Different
+content cannot replace a scope already observed at that version. Older
+snapshots are ignored. Legacy grants remain creation-only. Unversioned
+login claims and old avatar-only events can refresh a legacy row until
+its first versioned snapshot. Keep migration 060 and a compatible Web
+build when rolling back after enabling this event.
+
+For an operator-approved historical backfill, review the original SSO
+issuer, recipient and permitted history first. After reconciling migration
+058 evidence, run [signed-in-subjects.sql](scripts/signed-in-subjects.sql)
+manually with a read-only account. Export only the single column, without
+a header. It includes former users with recorded sign-in evidence and
+excludes grants alone, zero markers and unknown history. Keep the output
+private and out of logs. The query neither grants access nor imports data.
+
 ### Who appears in Users
 
 The directory lists people with a current VideoSite role and people who
@@ -74,7 +136,7 @@ container once they reach SQL, before expiring the relevant sessions.
 node scripts/reconcile-user-directory.js
 ```
 
-The command checks 058 first, reports only the number of newly confirmed
+The command checks migrations 058 through 060 first, reports only the number of newly confirmed
 sign-ins and can be repeated. It does not flush Redis, clear markers,
 restore access or reconstruct evidence that no longer exists.
 

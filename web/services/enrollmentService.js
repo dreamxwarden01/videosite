@@ -1,5 +1,5 @@
 const { getPool, idBuf } = require('../config/database');
-const { ACCESS_JOIN, DIRECTORY_USERS } = require('./userDirectory');
+const { ACCESS_JOIN, DIRECTORY_USERS, directoryOrder, visibleProfile } = require('./userDirectory');
 const { resolvePermissions } = require('./permissionService');
 const enrollmentCache = require('./cache/enrollmentCache');
 const watchProgressCache = require('./cache/watchProgressCache');
@@ -85,7 +85,7 @@ async function getCourseEnrollments(courseId) {
          ORDER BY e.enrolled_at DESC`,
         [courseId]
     );
-    return rows;
+    return rows.map(row => visibleProfile(row));
 }
 
 async function getUserEnrollments(userId) {
@@ -136,10 +136,10 @@ async function getEnrollableStudents(actingUserLevel) {
                o.override_value = 2
                OR (o.override_value IS NULL AND rp.role_id IS NULL)
            )
-         ORDER BY u.display_name ASC, u.user_id ASC`,
+         ORDER BY ${directoryOrder()}`,
         [actingUserLevel]
     );
-    return rows;
+    return rows.map(row => visibleProfile(row));
 }
 
 // Commit a whole set of enrollment changes for one user in ONE transaction, so
@@ -257,10 +257,10 @@ async function getAllUsersWithEnrollment(courseId, actingUserLevel) {
          ${ACCESS_JOIN}
          LEFT JOIN enrollments e ON u.user_id = e.user_id AND e.course_id = ?
          WHERE r.permission_level > ? AND ${DIRECTORY_USERS}
-         ORDER BY u.username`,
+         ORDER BY ${directoryOrder()}`,
         [courseId, actingUserLevel]
     );
-    return rows;
+    return rows.map(row => visibleProfile(row));
 }
 
 module.exports = {

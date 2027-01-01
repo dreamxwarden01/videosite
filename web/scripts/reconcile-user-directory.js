@@ -16,6 +16,6 @@ async function main() {
     }
 }
 main().catch(() => {
-    console.error('User directory reconciliation failed. Check database access and migration 058.');
+    console.error('User directory reconciliation failed. Check database access and migrations 058 through 060.');
     process.exitCode = 1;
 });

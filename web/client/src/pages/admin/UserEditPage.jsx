@@ -15,6 +15,7 @@ import PermSelector from '../../components/PermSelector';
 import { exactTime, fmtWatch, fmtClock } from '../../utils/timeFormat';
 import TimeAgo from '../../components/TimeAgo';
 import UserAccessStatus from '../../components/UserAccessStatus';
+import { profileName } from '../../utils/profileName';
 
 const TRI_OPTIONS = [
   { value: 0, label: 'Inherit', tone: 'inherit' },
@@ -291,7 +292,7 @@ export default function UserEditPage() {
     { key: 'playback', label: 'Playback stats', icon: <StatsIcon /> },
   ];
 
-  const name = targetUser ? (targetUser.display_name || targetUser.username) : '';
+  const name = targetUser ? profileName(targetUser) : '';
 
   return (
     <>
@@ -310,7 +311,9 @@ export default function UserEditPage() {
             <Avatar user={targetUser} name={name} className="vs-pmenu-av" />
             <div className="vs-edit-idn">
               <p className="vs-edit-name">{name}</p>
-              <p className="vs-edit-sub">{targetUser.username} · {targetUser.email || '—'}</p>
+              {(targetUser.username || targetUser.email) && (
+                <p className="vs-edit-sub">{[targetUser.username, targetUser.email].filter(Boolean).join(' · ')}</p>
+              )}
             </div>
             <span className="vs-edit-role">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" /></svg>
@@ -336,7 +339,7 @@ export default function UserEditPage() {
                   <p className="vs-pane-sub">Identity, role and access. These are read-only here.</p>
 
                   <RoField label="Display name">{targetUser.display_name || '—'}</RoField>
-                  <RoField label="Username">{targetUser.username}</RoField>
+                  <RoField label="Username">{targetUser.username || 'Not set'}</RoField>
                   <RoField label="Email">{targetUser.email || '—'}</RoField>
                   <RoField label="Role">{targetUser.role_name || 'No role'}</RoField>
                   <RoField label="Access"><UserAccessStatus status={targetUser.access_status} /></RoField>

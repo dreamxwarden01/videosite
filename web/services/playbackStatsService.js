@@ -9,6 +9,7 @@
 // pool's typeCast returns it as canonical 32-char lower-hex, which is also the
 // form the Redis keys use (recordProgress(user.user_id, …)).
 
+const { visibleProfile } = require('./userDirectory');
 const { getPool, idBuf } = require('../config/database');
 const watchProgressCache = require('./cache/watchProgressCache');
 
@@ -129,6 +130,7 @@ async function getCourseStats(courseId) {
     }
 
     const mkStudent = (u, source) => {
+        visibleProfile(u);
         const e = perUser.get(u.user_id) || { total: 0, lastMs: 0 };
         return {
             user_id: u.user_id,
@@ -144,11 +146,12 @@ async function getCourseStats(courseId) {
         ...enrolled.map((u) => mkStudent(u, 'enrolled')),
         ...allAccess.map((u) => mkStudent(u, 'all-access')),
     ];
-    // Display name ascending, then user_id (uuid hex) ascending — matches the
-    // admin Users/Enrollment roster convention.
-    students.sort((a, b) =>
-        (a.display_name || '').localeCompare(b.display_name || '') ||
-        a.user_id.localeCompare(b.user_id));
+    // Match the directory and enrollment pickers, including unnamed rows.
+    const label = student => student.display_name.trim() || student.username?.trim() || '';
+    students.sort((a, b) => {
+        const left = label(a), right = label(b);
+        return Number(!left) - Number(!right) || left.localeCompare(right) || a.user_id.localeCompare(b.user_id);
+    });
 
     const totalDuration = videos.reduce((s, v) => s + (v.duration_seconds || 0), 0);
     return {

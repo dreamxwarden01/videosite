@@ -1,9 +1,10 @@
 const { getPool, idBuf } = require('../config/database');
-const { ACCESS_JOIN, DIRECTORY_USERS } = require('./userDirectory');
+const { ACCESS_JOIN, DIRECTORY_USERS, DIRECTORY_NAME, DIRECTORY_USERNAME, directoryOrder, visibleName, visibleProfile } = require('./userDirectory');
 const permCache = require('./cache/permissionCache');
 const userCache = require('./cache/userCache');
-const { subject, profileText } = require('../lib/ssoRoleProtocol');
-const { randomBytes } = require('node:crypto');
+const { subject, profileText, loginSnapshot } = require('../lib/ssoRoleProtocol');
+const { transaction } = require('../lib/sqlTransaction');
+const { stageIdentity, finishIdentity } = require('./identityService');
 
 // A subject is the identity. Names and email are mirrors, and a stale mirror
 // belonging to another subject must never make us merge or overwrite that row.
@@ -21,14 +22,12 @@ async function createMissingBySub(sub, profile, roleId, { connection = null } = 
     // first-login transaction is creating the same subject.
     const [[existing]] = await db.execute('SELECT * FROM users WHERE user_id=?', [id]);
     if (existing) return { user: existing, created: false };
-    const fallback = 'u_' + hexId;
-    let username = profileText(profile.preferred_username, 50) ? profile.preferred_username : fallback;
-    let usedStableFallback = username === fallback;
-    const displayName = profileText(profile.name, 100) ? profile.name : username;
+    let username = profileText(profile.preferred_username, 50) ? visibleName(profile.preferred_username, hexId) : null;
+    const displayName = profileText(profile.name, 100) ? profile.name : '';
     let email = profileText(profile.email, 254) ? profile.email : null;
     const picture = typeof profile.picture === 'string'
         && new RegExp('^' + sub + '-[0-9a-f]{16}\\.webp$').test(profile.picture) ? profile.picture : null;
-    for (let attempt = 0; attempt < 5; attempt++) {
+    for (let attempt = 0; attempt < 3; attempt++) {
         try {
             await db.execute(`INSERT INTO users(user_id,username,display_name,email,sso_avatar,role_id,has_signed_in)
                 VALUES(?,?,?,?,?,?,0)`, [id, username, displayName, email, picture, roleId]);
@@ -39,14 +38,9 @@ async function createMissingBySub(sub, profile, roleId, { connection = null } = 
             const winner = await read();
             if (winner) return { user: winner, created: false };
             let changed = false;
-            const [[otherUsername]] = await db.execute('SELECT user_id FROM users WHERE username=? FOR UPDATE', [username]);
-            if (otherUsername) {
-                // Legacy data may already own even the subject-derived name.
-                // Keep the UUID identity and choose another local mirror name;
-                // 34 + 1 + 14 = 49 characters, within users.username's limit.
-                username = usedStableFallback ? fallback + '_' + randomBytes(7).toString('hex') : fallback;
-                usedStableFallback = true;
-                changed = true;
+            if (username !== null) {
+                const [[other]] = await db.execute('SELECT user_id FROM users WHERE username=? FOR UPDATE', [username]);
+                if (other) { username = null; changed = true; }
             }
             if (email !== null) {
                 const [[other]] = await db.execute('SELECT user_id FROM users WHERE email=? FOR UPDATE', [email]);
@@ -69,36 +63,62 @@ const ACCESS_STATUS = `CASE
     ELSE 'unknown' END AS access_status`;
 
 async function refreshLoginProfile(pool, hexId, claims, user) {
-    // Only an authenticated login refreshes an existing profile. In particular,
-    // this also runs when an older event seed wins a first-login insert race.
+    // An unversioned login can only refresh a legacy mirror. Each SQL
+    // statement repeats the check in case a snapshot won after our read.
+    if (user.profile_revision != null) return visibleProfile(user, hexId);
     const displayName = profileText(claims.name, 100) ? claims.name : user.display_name;
     let email = profileText(claims.email, 254) ? claims.email : user.email;
-    if (displayName === user.display_name && email === user.email) return user;
+    // Refresh an authenticated name on this subject only. Compare the
+    // original bytes so a delayed write cannot replace a concurrent winner.
+    // Keep this independent of email and never evict another subject.
+    const username = visibleName(claims.preferred_username, hexId);
+    if (profileText(username, 50) && username !== user.username) {
+        try {
+            const [result] = await pool.execute(`UPDATE users SET username=?
+                WHERE user_id=? AND profile_revision IS NULL AND CAST(username AS BINARY) <=> CAST(? AS BINARY)`,
+                [username, idBuf(hexId), user.username]);
+            if (result.affectedRows) {
+                user.username = username;
+                await userCache.invalidate(hexId).catch(() => console.warn('sso_login_profile_cache_refresh_failed'));
+            } else {
+                const [[current]] = await pool.execute('SELECT username FROM users WHERE user_id=?', [idBuf(hexId)]);
+                if (current) user.username = current.username;
+            }
+        } catch (error) {
+            console.warn(error.code === 'ER_DUP_ENTRY' ? 'sso_login_profile_username_conflict' : 'sso_login_profile_refresh_failed');
+        }
+    }
+    if (displayName === user.display_name && email === user.email) return visibleProfile(user, hexId);
+    const write = () => pool.execute('UPDATE users SET display_name = ?, email = ? WHERE user_id = ? AND profile_revision IS NULL',
+        [displayName, email, idBuf(hexId)]);
+    let result;
     try {
-        await pool.execute('UPDATE users SET display_name = ?, email = ? WHERE user_id = ?',
-            [displayName, email, idBuf(hexId)]);
+        [result] = await write();
     } catch (error) {
         // This statement updates no other unique field. A stale email mirror
         // on another subject is not an identity link and must never merge rows.
         // Still refresh the name, and leave the conflicting email unclaimed.
         if (error.code !== 'ER_DUP_ENTRY' || email === null) {
             console.warn('sso_login_profile_refresh_failed');
-            return user;
+            return visibleProfile(user, hexId);
         }
         email = null;
         try {
-            await pool.execute('UPDATE users SET display_name = ?, email = ? WHERE user_id = ?',
-                [displayName, email, idBuf(hexId)]);
+            [result] = await write();
         } catch {
             console.warn('sso_login_profile_refresh_failed');
-            return user;
+            return visibleProfile(user, hexId);
         }
         console.warn('sso_login_profile_email_conflict');
+    }
+    if (!result.affectedRows) {
+        const [[current]] = await pool.execute('SELECT * FROM users WHERE user_id=?', [idBuf(hexId)]);
+        return visibleProfile(current || user, hexId);
     }
     user.display_name = displayName;
     user.email = email;
     await userCache.invalidate(hexId).catch(() => console.warn('sso_login_profile_cache_refresh_failed'));
-    return user;
+    return visibleProfile(user, hexId);
 }
 
 // Resolve the local user for an OIDC subject, or JIT-create on first login.
@@ -111,22 +131,33 @@ async function findOrCreateBySub(claims) {
     const sub = subject(claims.sub);
     const hexId = sub.replace(/-/g, '').toLowerCase();
 
+    const incoming = Object.hasOwn(claims, 'profile_revision') ? loginSnapshot(claims) : null;
     const [rows] = await pool.execute('SELECT * FROM users WHERE user_id = ?', [idBuf(hexId)]);
-    if (rows[0]) {
-        return refreshLoginProfile(pool, hexId, claims, rows[0]);
-    }
+    if (rows[0] && !incoming) return refreshLoginProfile(pool, hexId, claims, rows[0]);
 
     // JIT-create. The placeholder role is immediately overwritten by the
     // app_role claim the callback applies (the SSO refuses sign-in entirely
     // for No-access users, so a JIT user always arrives with a role claim).
-    // username/display_name fall back when a claim is absent; a username
-    // clash uses a bounded subject-derived name instead of changing identity.
-    const [[fallbackRole]] = await pool.execute(
-        'SELECT role_id FROM roles ORDER BY permission_level DESC LIMIT 1'
-    );
-    if (!fallbackRole) throw new Error('role_out_of_sync');
-    const result = await createMissingBySub(sub, claims, fallbackRole.role_id);
-    return refreshLoginProfile(pool, hexId, claims, result.user);
+    // Absent or conflicting usernames remain NULL. Only sub binds an account.
+    let roleId;
+    if (!rows[0]) {
+        const [[fallbackRole]] = await pool.execute('SELECT role_id FROM roles ORDER BY permission_level DESC LIMIT 1');
+        if (!fallbackRole) throw new Error('role_out_of_sync');
+        roleId = fallbackRole.role_id;
+    }
+    if (incoming) {
+        const { plan, user } = await transaction(pool, async db => {
+            if (!rows[0]) await createMissingBySub(sub, incoming.profile, roleId, { connection: db });
+            const plan = await stageIdentity(incoming, db);
+            const [[user]] = await db.execute('SELECT * FROM users WHERE user_id=? FOR UPDATE', [idBuf(hexId)]);
+            if (!user) throw new Error('user_profile_unavailable');
+            return { plan, user };
+        });
+        await finishIdentity(plan).catch(() => console.warn('sso_login_profile_cache_refresh_failed'));
+        return visibleProfile(user, hexId);
+    }
+    const result = await createMissingBySub(sub, claims, roleId);
+    return result.created ? visibleProfile(result.user, hexId) : refreshLoginProfile(pool, hexId, claims, result.user);
 }
 
 // The login callback calls this only once its final policy checks pass.
@@ -158,8 +189,8 @@ async function getUserById(userId) {
         [idBuf(userId)]
     );
     if (!rows[0]) return null;
-    const { has_signed_in, ...profile } = rows[0];
-    return profile;
+    const { has_signed_in, profile_revision, profile_name_digest, profile_email_digest, ...profile } = rows[0];
+    return visibleProfile(profile);
 }
 
 async function updateUser(userId, updates, { connection = null, invalidate = true } = {}) {
@@ -211,7 +242,7 @@ async function listUsers(actingUserLevel, page = 1, limit = 10, dir = 'DESC', se
     // interpolated — so it can't be an injection vector.
     const term = String(search || '').trim().slice(0, 100);
     const searchSql = term
-        ? " AND (u.display_name LIKE ? ESCAPE '\\\\' OR u.username LIKE ? ESCAPE '\\\\' OR u.email LIKE ? ESCAPE '\\\\')"
+        ? ` AND (${DIRECTORY_NAME} LIKE ? ESCAPE '\\\\' OR ${DIRECTORY_USERNAME} LIKE ? ESCAPE '\\\\' OR u.email LIKE ? ESCAPE '\\\\')`
         : '';
     const likeParams = term ? (() => { const l = '%' + term.replace(/[\\%_]/g, (c) => '\\' + c) + '%'; return [l, l, l]; })() : [];
 
@@ -237,15 +268,13 @@ async function listUsers(actingUserLevel, page = 1, limit = 10, dir = 'DESC', se
                 u.sso_avatar AS avatar,
                 r.role_name, r.permission_level, ${ACCESS_STATUS}
          ${directory}
-         ORDER BY r.permission_level ${orderDir},
-                  u.display_name ${orderDir},
-                  u.user_id ${orderDir}
+         ORDER BY r.permission_level ${orderDir}, ${directoryOrder(orderDir)}
          LIMIT ${lim} OFFSET ${off}`,
         [level, ...likeParams]
     );
 
     return {
-        users: rows,
+        users: rows.map(row => visibleProfile(row)),
         total,
         page: effPage,
         totalPages
